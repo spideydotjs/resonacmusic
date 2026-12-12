@@ -587,6 +587,17 @@ func TestPlayerOnlyFocusViewAndLyricsSwitch(t *testing.T) {
 		t.Fatalf("expected 'v' key to enter Player-Only view")
 	}
 
+	// Populate synced lyrics and verify Player-Only split panel renders Lyrics, supports click-to-seek,
+	// wheel-scroll unfollow, and isolates Urdu RTL lines cleanly next to the art column.
+	m.lyrics = catalog.LyricsResult{
+		Source: "Synced",
+		Lines: []catalog.LyricLine{
+			{Start: 0, End: 40000, Text: "پتا نہیں چلا، ہم بدل گئے"},
+			{Start: 40000, End: 95000, Text: "تیرے دیدار سے پہلے"},
+			{Start: 95000, End: 145000, Text: "الفاظ ہی نہیں ہیں"},
+		},
+	}
+
 	for _, sz := range [][2]int{{72, 20}, {96, 26}, {140, 36}} {
 		nextM, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
 		m = nextM.(Model)
@@ -598,14 +609,26 @@ func TestPlayerOnlyFocusViewAndLyricsSwitch(t *testing.T) {
 			if lw := lipgloss.Width(ln); lw > sz[0] {
 				t.Fatalf("size %dx%d line %d exceeded width: %d", sz[0], sz[1], r, lw)
 			}
+			if containsRTL(ln) {
+				stripped := ansi.Strip(ln)
+				if !strings.Contains(stripped, "ˑ") {
+					t.Fatalf("size %dx%d RTL line %d missing Bidi isolation guard: %q", sz[0], sz[1], r, stripped)
+				}
+			}
 		}
 		if !strings.Contains(view, "NOW PLAYING") || !strings.Contains(view, "Midnight signal") {
 			t.Fatalf("expected Player-Only view to render Now Playing metadata at %dx%d", sz[0], sz[1])
 		}
+		if sz[0] >= 80 && !strings.Contains(view, "LYRICS") {
+			t.Fatalf("expected wide Player-Only view (%dx%d) to render right-hand LYRICS column", sz[0], sz[1])
+		}
 	}
 
-	// Click play/pause pill & seek bar in Player-Only view
-	_, zones, barY, barX0, barW := m.playerOnlyLayout()
+	// Click play/pause pill, seek bar, and a synced lyric line in Player-Only view
+	_, zones, barY, barX0, barW, splitX := m.playerOnlyLayout()
+	if splitX <= 0 {
+		t.Fatalf("expected positive splitX on wide Player-Only layout, got %d", splitX)
+	}
 	zPlay := findRectZone(t, zones, "play")
 	wasPaused := ply.paused
 	m, _ = clickAt(m, zPlay.x0+1, zPlay.y)
@@ -615,6 +638,18 @@ func TestPlayerOnlyFocusViewAndLyricsSwitch(t *testing.T) {
 	m, _ = clickAt(m, barX0+barW/2, barY)
 	if m.status.Position < 90 || m.status.Position > 130 {
 		t.Fatalf("expected clicking middle of Player-Only seek bar to seek near ~111s, got %.1fs", m.status.Position)
+	}
+	zLyric2 := findRectZone(t, zones, "seek-lyric:2")
+	m, _ = clickAt(m, zLyric2.x0+1, zLyric2.y)
+	if m.status.Position < 90 || m.status.Position > 100 {
+		t.Fatalf("expected clicking lyric line 2 in Player-Only view to seek to ~95s, got %.1fs", m.status.Position)
+	}
+
+	// Wheel down in the right Lyrics column toggles follow off cleanly
+	nextM, _ = m.Update(tea.MouseMsg{X: splitX + 4, Y: 8, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	m = nextM.(Model)
+	if m.lyricsFollow {
+		t.Fatalf("expected scrolling right Lyrics column in Player-Only view to disable lyricsFollow")
 	}
 
 	// Pressing '4' from Player-Only view opens Lyrics directly
@@ -627,7 +662,7 @@ func TestPlayerOnlyFocusViewAndLyricsSwitch(t *testing.T) {
 	// Re-enter via 'v' then exit via [v] Full UI click
 	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
 	m = nextM.(Model)
-	_, zones, _, _, _ = m.playerOnlyLayout()
+	_, zones, _, _, _, _ = m.playerOnlyLayout()
 	zExit := findRectZone(t, zones, "exit")
 	m, _ = clickAt(m, zExit.x0+1, zExit.y)
 	if m.playerOnly {

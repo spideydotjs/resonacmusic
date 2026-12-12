@@ -942,7 +942,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
 	}
 
 	// Queue-focused navigation & actions
-	if m.focusQueue || m.tab == TabQueue {
+	if !m.playerOnly && (m.focusQueue || m.tab == TabQueue) {
 		switch key {
 		case "up", "k":
 			if m.queueCursor > 0 {
@@ -993,7 +993,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
 	}
 
 	// Lyrics viewport scroll
-	if m.tab == TabLyrics {
+	if m.tab == TabLyrics || m.playerOnly {
 		switch key {
 		case "up", "k":
 			m.scrollLyrics(-1)
@@ -1777,7 +1777,77 @@ func bgSpan(s string, bg lipgloss.Color) string {
 	return lipgloss.NewStyle().Background(bg).Render(s)
 }
 
-func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX0, barW int) {
+func (m Model) renderLyricBody(w, avail int) (lines []string, start, end, active int) {
+	_, hasCur := m.queue.Current()
+	th := m.styles.Theme
+	active = -1
+
+	if len(m.lyrics.Lines) > 0 {
+		posMs := int64(m.status.Position * 1000)
+		active = catalog.ActiveLyricIndex(m.lyrics.Lines, posMs)
+		if m.lyricsFollow {
+			if active >= 0 {
+				start = active - avail/2
+			}
+		} else {
+			start = m.lyricsScroll
+		}
+		maxStart := max(0, len(m.lyrics.Lines)-avail)
+		if start < 0 {
+			start = 0
+		}
+		if start > maxStart {
+			start = maxStart
+		}
+		end = min(len(m.lyrics.Lines), start+avail)
+
+		for i := start; i < end; i++ {
+			text := strings.TrimSpace(m.lyrics.Lines[i].Text)
+			if text == "" {
+				text = "· · ·"
+			}
+			clipped := truncate(text, max(4, w-7))
+			if i == active {
+				activeStr := lipgloss.NewStyle().Foreground(th.Accent).Background(th.HighlightBg).Bold(true).Render("▶  " + clipped)
+				lines = append(lines, highlightLine(activeStr, w, th))
+			} else if active >= 0 && i < active {
+				lines = append(lines, bgSpan("   ", th.Bg)+m.styles.Muted.Render("·  "+clipped))
+			} else {
+				lines = append(lines, bgSpan("   ", th.Bg)+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
+			}
+		}
+		return
+	}
+
+	if strings.TrimSpace(m.lyrics.Lyrics) != "" {
+		rawLines := strings.Split(strings.TrimSpace(m.lyrics.Lyrics), "\n")
+		maxStart := max(0, len(rawLines)-avail)
+		start = m.lyricsScroll
+		if start < 0 {
+			start = 0
+		}
+		if start > maxStart {
+			start = maxStart
+		}
+		end = min(len(rawLines), start+avail)
+		for i := start; i < end; i++ {
+			clipped := truncate(strings.TrimSpace(rawLines[i]), max(4, w-7))
+			lines = append(lines, bgSpan("   ", th.Bg)+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
+		}
+		return
+	}
+
+	msg := "Play a song to view lyrics."
+	if hasCur && m.resolving {
+		msg = "Loading lyrics…"
+	} else if hasCur {
+		msg = "No lyrics available for this track."
+	}
+	lines = append(lines, m.styles.Muted.Render(truncate(msg, max(8, w))))
+	return
+}
+
+func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX0, barW, splitX int) {
 	w := max(24, m.width)
 	h := max(12, m.height)
 	th := m.styles.Theme
@@ -1851,126 +1921,283 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 	hintRelY := innerH - 1
 	availHero := barRelY - len(lines)
 
-	// Hero Artwork + Track Metadata block (spacious, centered vertically without waveform clutter)
-	if m.artMode != ArtOff && availHero >= 8 && innerW >= 42 {
-		maxRowsByH := min(12, availHero-2)
-		maxRowsByW := max(5, (innerW-24)/2)
-		artRows := min(maxRowsByH, maxRowsByW)
-		if artRows < 5 {
-			artRows = 5
+	// Build reusable badges slice for hero
+	var badgeStr strings.Builder
+	type bSeg struct {
+		id  string
+		gap int
+		s   string
+	}
+	var badgeSegs []bSeg
+	autoFG := th.Muted
+	if m.autoplay {
+		autoFG = th.Accent
+	}
+	badgeSegs = append(badgeSegs, bSeg{id: "auto", gap: 0, s: lipgloss.NewStyle().Foreground(autoFG).Background(th.Bg).Render("[AUTO]")})
+	if m.shuffle {
+		badgeSegs = append(badgeSegs, bSeg{id: "shuf", gap: 1, s: lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Render("[SHUF]")})
+	}
+	if ok {
+		likeChar := "♡ Like"
+		likeFG := th.Muted
+		if m.isLiked(cur.ID) {
+			likeChar = "♥ Liked"
+			likeFG = th.Liked
 		}
-		artCols := artRows * 2
-		trackID := cur.ID
-		if !ok {
-			trackID = "__idle__"
+		badgeSegs = append(badgeSegs, bSeg{id: "like", gap: 2, s: lipgloss.NewStyle().Foreground(likeFG).Background(th.Bg).Render(likeChar)})
+	}
+	badgeSegs = append(badgeSegs, bSeg{id: "vol", gap: 2, s: m.styles.Muted.Render(fmt.Sprintf("VOL %.0f%%", m.volume))})
+	for _, bs := range badgeSegs {
+		if bs.gap > 0 {
+			badgeStr.WriteString(bgSpan(strings.Repeat(" ", bs.gap), th.Bg))
 		}
-		artLines := m.art.Render(trackID, m.artMode, artCols, artRows, th, th.Bg)
+		badgeStr.WriteString(bs.s)
+	}
 
-		padAbove := max(1, (availHero-artRows)/2)
-		for p := 0; p < padAbove; p++ {
-			lines = append(lines, "")
-		}
+	if innerW >= 80 && availHero >= 10 {
+		// Wide Player-Only layout: Left cover + metadata, Right live synchronized lyrics!
+		leftW := min(max(38, (innerW*44)/100), innerW-34)
+		sepW := 3
+		rightW := max(24, innerW-leftW-sepW)
+		splitX = 2 + leftW
 
-		infoW := max(12, innerW-artCols-4)
-		var badgeStr strings.Builder
-		var badgeSegs []struct {
-			id  string
-			gap int
-			s   string
-		}
-		autoFG := th.Muted
-		if m.autoplay {
-			autoFG = th.Accent
-		}
-		badgeSegs = append(badgeSegs, struct {
-			id  string
-			gap int
-			s   string
-		}{id: "auto", gap: 0, s: lipgloss.NewStyle().Foreground(autoFG).Background(th.Bg).Render("[AUTO]")})
-		if m.shuffle {
-			badgeSegs = append(badgeSegs, struct {
-				id  string
-				gap int
-				s   string
-			}{id: "shuf", gap: 1, s: lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Render("[SHUF]")})
-		}
-		if ok {
-			likeChar := "♡ Like"
-			likeFG := th.Muted
-			if m.isLiked(cur.ID) {
-				likeChar = "♥ Liked"
-				likeFG = th.Liked
-			}
-			badgeSegs = append(badgeSegs, struct {
-				id  string
-				gap int
-				s   string
-			}{id: "like", gap: 2, s: lipgloss.NewStyle().Foreground(likeFG).Background(th.Bg).Render(likeChar)})
-		}
-		badgeSegs = append(badgeSegs, struct {
-			id  string
-			gap int
-			s   string
-		}{id: "vol", gap: 2, s: m.styles.Muted.Render(fmt.Sprintf("VOL %.0f%%", m.volume))})
-
-		for _, bs := range badgeSegs {
-			if bs.gap > 0 {
-				badgeStr.WriteString(bgSpan(strings.Repeat(" ", bs.gap), th.Bg))
-			}
-			badgeStr.WriteString(bs.s)
-		}
-
-		heroBaseY := 1 + len(lines)
-		padTop := max(0, (artRows-5)/2)
-		metaRows := make([]string, artRows)
-		rowTitle := padTop
-		rowArtist := padTop + 1
-		rowAlbum := padTop + 2
-		rowBadges := padTop + 3
-		if album == "" {
-			rowBadges = padTop + 2
-		}
-		rowAction := rowBadges + 2
-		if rowTitle < artRows {
-			metaRows[rowTitle] = lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, infoW))
-		}
-		if rowArtist < artRows {
-			metaRows[rowArtist] = m.styles.Muted.Render(truncate(artist, infoW))
-		}
-		if album != "" && rowAlbum < artRows {
-			metaRows[rowAlbum] = m.styles.Muted.Render(truncate(album, infoW))
-		}
-		if rowBadges < artRows {
-			metaRows[rowBadges] = truncate(badgeStr.String(), infoW)
-			bx := 2 + artCols + 4
-			for _, bs := range badgeSegs {
-				bx += bs.gap
-				bw := ansi.StringWidth(bs.s)
-				if bx+bw <= w-2 {
-					zones = append(zones, rectZone{id: bs.id, y: heroBaseY + rowBadges, x0: bx, x1: bx + bw})
+		leftLines := make([]string, availHero)
+		heroStart := 0
+		if m.artMode != ArtOff && availHero >= 8 {
+			sideBySideHero := leftW >= 42 && availHero >= 8
+			if sideBySideHero {
+				artRows := min(10, min(availHero-2, max(5, (leftW-20)/2)))
+				artCols := artRows * 2
+				trackID := cur.ID
+				if !ok {
+					trackID = "__idle__"
 				}
-				bx += bw
+				artLines := m.art.Render(trackID, m.artMode, artCols, artRows, th, th.Bg)
+				padAbove := max(1, (availHero-artRows)/2)
+				infoW := max(10, leftW-artCols-3)
+				padTop := max(0, (artRows-5)/2)
+				metaRows := make([]string, artRows)
+				rowTitle := padTop
+				rowArtist := padTop + 1
+				rowAlbum := padTop + 2
+				rowBadges := padTop + 3
+				if album == "" {
+					rowBadges = padTop + 2
+				}
+				if rowTitle < artRows {
+					metaRows[rowTitle] = lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, infoW))
+				}
+				if rowArtist < artRows {
+					metaRows[rowArtist] = m.styles.Muted.Render(truncate(artist, infoW))
+				}
+				if album != "" && rowAlbum < artRows {
+					metaRows[rowAlbum] = m.styles.Muted.Render(truncate(album, infoW))
+				}
+				if rowBadges < artRows {
+					metaRows[rowBadges] = truncate(badgeStr.String(), infoW)
+					bx := 2 + artCols + 3
+					for _, bs := range badgeSegs {
+						bx += bs.gap
+						bw := ansi.StringWidth(bs.s)
+						if bx+bw <= 2+leftW {
+							zones = append(zones, rectZone{id: bs.id, y: 2 + padAbove + rowBadges, x0: bx, x1: bx + bw})
+						}
+						bx += bw
+					}
+				}
+				for r := 0; r < artRows; r++ {
+					rowY := 2 + padAbove + r
+					zones = append(zones, rectZone{id: "lyrics", y: rowY, x0: 2, x1: 2 + artCols})
+					leftLines[padAbove+r] = artLines[r] + bgSpan("   ", th.Bg) + metaRows[r]
+				}
+				heroStart = padAbove + artRows
+			} else {
+				// Stacked centered cover above metadata inside narrower left col
+				artRows := min(8, max(5, availHero-6))
+				artCols := artRows * 2
+				if artCols > leftW-2 {
+					artCols = max(8, ((leftW - 2) / 2) * 2)
+					artRows = artCols / 2
+				}
+				trackID := cur.ID
+				if !ok {
+					trackID = "__idle__"
+				}
+				artLines := m.art.Render(trackID, m.artMode, artCols, artRows, th, th.Bg)
+				blockH := artRows + 4
+				if album != "" {
+					blockH++
+				}
+				padAbove := max(1, (availHero-blockH)/2)
+				for r := 0; r < artRows && padAbove+r < availHero; r++ {
+					zones = append(zones, rectZone{id: "lyrics", y: 2 + padAbove + r, x0: 2, x1: 2 + artCols})
+					leftLines[padAbove+r] = artLines[r]
+				}
+				yMeta := padAbove + artRows + 1
+				if yMeta < availHero {
+					leftLines[yMeta] = lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, leftW))
+					yMeta++
+				}
+				if yMeta < availHero {
+					leftLines[yMeta] = m.styles.Muted.Render(truncate(artist, leftW))
+					yMeta++
+				}
+				if album != "" && yMeta < availHero {
+					leftLines[yMeta] = m.styles.Muted.Render(truncate(album, leftW))
+					yMeta++
+				}
+				if yMeta < availHero {
+					leftLines[yMeta] = truncate(badgeStr.String(), leftW)
+					bx := 2
+					for _, bs := range badgeSegs {
+						bx += bs.gap
+						bw := ansi.StringWidth(bs.s)
+						if bx+bw <= 2+leftW {
+							zones = append(zones, rectZone{id: bs.id, y: 2 + yMeta, x0: bx, x1: bx + bw})
+						}
+						bx += bw
+					}
+				}
+				heroStart = yMeta
 			}
+		} else {
+			padAbove := max(1, (availHero-4)/2)
+			leftLines[padAbove] = lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, leftW))
+			if padAbove+1 < availHero {
+				leftLines[padAbove+1] = m.styles.Muted.Render(truncate(artist, leftW))
+			}
+			if padAbove+2 < availHero {
+				leftLines[padAbove+2] = truncate(badgeStr.String(), leftW)
+			}
+			heroStart = padAbove + 3
 		}
-		if rowAction < artRows {
-			lyrChip := lipgloss.NewStyle().Foreground(th.OnAccent).Background(th.Accent).Bold(true).Padding(0, 1).Render("4 Lyrics")
-			zones = append(zones, rectZone{id: "lyrics", y: heroBaseY + rowAction, x0: 2 + artCols + 4, x1: 2 + artCols + 4 + ansi.StringWidth(lyrChip)})
-			metaRows[rowAction] = lyrChip
+		_ = heroStart
+
+		// Right Column: Synchronized Lyrics panel utilizing the full open space
+		rightLines := make([]string, availHero)
+		lyrHead := lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Bold(true).Render("LYRICS")
+		lyrBadge := ""
+		if len(m.lyrics.Lines) > 0 {
+			if m.lyricsFollow {
+				lyrBadge = lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Render("● SYNCED")
+			} else {
+				lyrBadge = m.styles.Muted.Render("● PAUSED")
+			}
+		} else if strings.TrimSpace(m.lyrics.Lyrics) != "" {
+			lyrBadge = m.styles.Muted.Render("● LYRICS")
+		}
+		rHeadLine := lyrHead
+		if lyrBadge != "" && rightW > ansi.StringWidth(lyrHead)+ansi.StringWidth(lyrBadge)+1 {
+			rHeadLine += bgSpan(strings.Repeat(" ", rightW-ansi.StringWidth(lyrHead)-ansi.StringWidth(lyrBadge)), th.Bg) + lyrBadge
+			zones = append(zones, rectZone{id: "toggle-follow", y: 2, x0: 2 + leftW + sepW + rightW - ansi.StringWidth(lyrBadge) - 1, x1: 2 + innerW})
+		}
+		rightLines[0] = rHeadLine
+		if availHero >= 3 {
+			rightLines[1] = lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render(strings.Repeat("─", rightW))
 		}
 
-		for r := 0; r < artRows; r++ {
-			zones = append(zones, rectZone{id: "lyrics", y: heroBaseY + r, x0: 2, x1: 2 + artCols})
-			lines = append(lines, artLines[r]+bgSpan("    ", th.Bg)+metaRows[r])
+		footerRes := 0
+		if availHero >= 7 {
+			footerRes = 1
+		}
+		lyricStartY := 2
+		lyricAvail := max(1, availHero-lyricStartY-footerRes)
+		bodyLines, startIdx, endIdx, _ := m.renderLyricBody(rightW, lyricAvail)
+		for idx, bl := range bodyLines {
+			r := lyricStartY + idx
+			if r >= availHero-footerRes {
+				break
+			}
+			rightLines[r] = bl
+			if len(m.lyrics.Lines) > 0 && startIdx+idx < endIdx {
+				zones = append(zones, rectZone{
+					id: fmt.Sprintf("seek-lyric:%d", startIdx+idx),
+					y:  2 + r,
+					x0: 2 + leftW + sepW,
+					x1: 2 + innerW,
+				})
+			}
+		}
+		if footerRes > 0 {
+			hint := "↑ ↓ Scroll   Click line to seek   c Auto-scroll"
+			if !m.lyricsFollow {
+				hint = "↑ ↓ Scroll   Click line to seek   c Resume sync"
+			}
+			rightLines[availHero-1] = m.styles.Muted.Render(truncate(hint, rightW))
+			zones = append(zones, rectZone{id: "toggle-follow", y: 2 + availHero - 1, x0: 2 + leftW + sepW, x1: 2 + innerW})
+		}
+
+		sepCol := bgSpan(" ", th.Bg) + lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render("│") + bgSpan(" ", th.Bg)
+		rtlGuard := lipgloss.NewStyle().Foreground(th.Bg).Background(th.Bg).Render("ˑ")
+		for r := 0; r < availHero; r++ {
+			l := truncate(leftLines[r], leftW)
+			lw := ansi.StringWidth(l)
+			if lw < leftW {
+				l += bgSpan(strings.Repeat(" ", leftW-lw), th.Bg)
+			}
+			rr := truncate(rightLines[r], rightW)
+			rw := ansi.StringWidth(rr)
+			if rw < rightW {
+				rr += bgSpan(strings.Repeat(" ", rightW-rw), th.Bg)
+			}
+			midSep := sepCol
+			if containsRTL(rr) {
+				// Anchor LTR immediately before right-column RTL lyric so left art/title never reverses
+				midSep = bgSpan(" ", th.Bg) + lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render("│") + rtlGuard
+			}
+			lines = append(lines, l+midSep+rr)
 		}
 	} else {
-		padAbove := max(1, (availHero-3)/2)
-		for p := 0; p < padAbove; p++ {
+		// Narrow Player-Only layout: stacked hero + compact active lyric snippet
+		if m.artMode != ArtOff && availHero >= 8 && innerW >= 42 {
+			artRows := min(8, availHero-4)
+			if artRows < 5 {
+				artRows = 5
+			}
+			artCols := artRows * 2
+			trackID := cur.ID
+			if !ok {
+				trackID = "__idle__"
+			}
+			artLines := m.art.Render(trackID, m.artMode, artCols, artRows, th, th.Bg)
+			infoW := max(10, innerW-artCols-3)
+			padTop := max(0, (artRows-4)/2)
+			metaRows := make([]string, artRows)
+			if padTop < artRows {
+				metaRows[padTop] = lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, infoW))
+			}
+			if padTop+1 < artRows {
+				metaRows[padTop+1] = m.styles.Muted.Render(truncate(artist, infoW))
+			}
+			if padTop+2 < artRows {
+				metaRows[padTop+2] = truncate(badgeStr.String(), infoW)
+			}
 			lines = append(lines, "")
+			heroBaseY := 1 + len(lines)
+			for r := 0; r < artRows; r++ {
+				zones = append(zones, rectZone{id: "lyrics", y: heroBaseY + r, x0: 2, x1: 2 + artCols})
+				lines = append(lines, artLines[r]+bgSpan("   ", th.Bg)+metaRows[r])
+			}
+		} else {
+			lines = append(lines, "", lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, innerW)))
+			lines = append(lines, m.styles.Muted.Render(truncate(artist, innerW)))
 		}
-		lines = append(lines, lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, innerW)))
-		lines = append(lines, m.styles.Muted.Render(truncate(artist, innerW)))
-		if album != "" {
-			lines = append(lines, m.styles.Muted.Render(truncate(album, innerW)))
+		remLines := barRelY - len(lines)
+		if remLines >= 4 && (len(m.lyrics.Lines) > 0 || strings.TrimSpace(m.lyrics.Lyrics) != "") {
+			lines = append(lines, "")
+			snippetAvail := min(3, remLines-2)
+			snipLines, startIdx, endIdx, _ := m.renderLyricBody(innerW, snippetAvail)
+			for idx, sl := range snipLines {
+				if len(m.lyrics.Lines) > 0 && startIdx+idx < endIdx {
+					zones = append(zones, rectZone{
+						id: fmt.Sprintf("seek-lyric:%d", startIdx+idx),
+						y:  1 + len(lines),
+						x0: 2,
+						x1: 2 + innerW,
+					})
+				}
+				lines = append(lines, sl)
+			}
 		}
 	}
 
@@ -2066,26 +2293,35 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 	for i := range box {
 		box[i] += "\x1b[K"
 	}
-	return strings.Join(box, "\n"), zones, barY, barX0, barW
+	return strings.Join(box, "\n"), zones, barY, barX0, barW, splitX
 }
 
 func (m *Model) handlePlayerOnlyMouse(msg tea.MouseMsg) tea.Cmd {
 	if msg.Action != tea.MouseActionPress {
 		return nil
 	}
-	if msg.Button == tea.MouseButtonWheelUp {
-		m.changeVolume(5)
-		return nil
-	}
-	if msg.Button == tea.MouseButtonWheelDown {
-		m.changeVolume(-5)
+	_, zones, barY, barX0, barW, splitX := m.playerOnlyLayout()
+
+	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		delta := -2
+		if msg.Button == tea.MouseButtonWheelDown {
+			delta = 2
+		}
+		if splitX > 0 && msg.X >= splitX && msg.Y > 1 && msg.Y < barY {
+			m.scrollLyrics(delta)
+			return nil
+		}
+		if delta < 0 {
+			m.changeVolume(5)
+		} else {
+			m.changeVolume(-5)
+		}
 		return nil
 	}
 	if msg.Button != tea.MouseButtonLeft {
 		return nil
 	}
 
-	_, zones, barY, barX0, barW := m.playerOnlyLayout()
 	if msg.Y == barY && barW > 0 && msg.X >= barX0 && msg.X < barX0+barW {
 		if dur := m.effectiveDuration(); dur > 0 {
 			ratio := 0.0
@@ -2097,35 +2333,49 @@ func (m *Model) handlePlayerOnlyMouse(msg tea.MouseMsg) tea.Cmd {
 		return nil
 	}
 
-	switch hitRect(zones, msg.X, msg.Y) {
-	case "play":
+	switch id := hitRect(zones, msg.X, msg.Y); {
+	case id == "play":
 		m.togglePause()
-	case "next":
+	case id == "next":
 		return m.advanceNext()
-	case "prev":
+	case id == "prev":
 		return m.previousTrack()
-	case "seek-back":
+	case id == "seek-back":
 		m.seekBy(-5)
-	case "seek-fwd":
+	case id == "seek-fwd":
 		m.seekBy(5)
-	case "auto":
+	case id == "auto":
 		return m.toggleAutoplay()
-	case "shuf":
+	case id == "shuf":
 		m.toggleShuffle()
-	case "like":
+	case id == "like":
 		if cur, ok := m.queue.Current(); ok {
 			m.toggleLike(cur)
 		}
-	case "vol":
+	case id == "vol":
 		m.toggleMute()
-	case "lyrics":
+	case id == "toggle-follow":
+		m.lyricsFollow = !m.lyricsFollow
+		if m.lyricsFollow {
+			m.setToast("Lyrics auto-follow on", false)
+		} else {
+			m.setToast("Lyrics auto-follow off", false)
+		}
+	case strings.HasPrefix(id, "seek-lyric:"):
+		idx := 0
+		fmt.Sscanf(strings.TrimPrefix(id, "seek-lyric:"), "%d", &idx)
+		if idx >= 0 && idx < len(m.lyrics.Lines) {
+			m.lyricsFollow = true
+			m.seekTo(float64(m.lyrics.Lines[idx].Start) / 1000.0)
+		}
+	case id == "lyrics":
 		m.playerOnly = false
 		return m.switchTab(TabLyrics, false)
-	case "settings":
+	case id == "settings":
 		m.openSettings()
-	case "help":
+	case id == "help":
 		m.showHelp = true
-	case "exit":
+	case id == "exit":
 		m.playerOnly = false
 	}
 	return nil
@@ -2349,7 +2599,7 @@ func (m Model) View() string {
 	}
 
 	if m.playerOnly {
-		s, _, _, _, _ := m.playerOnlyLayout()
+		s, _, _, _, _, _ := m.playerOnlyLayout()
 		return s
 	}
 
