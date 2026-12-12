@@ -3,11 +3,13 @@ module resonac
 go 1.27.5
 
 require (
+	github.com/Microsoft/go-winio v0.6.4
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.11.6
 	github.com/godbus/dbus/v5 v5.2.4
+	golang.org/x/image v0.49.0
 )
 
 require (
@@ -30,7 +32,6 @@ require (
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
-	golang.org/x/image v0.49.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )

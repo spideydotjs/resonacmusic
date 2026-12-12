@@ -1,5 +1,6 @@
 # Build outputs & local Python runtime
 /build/
+/dist/
 /website/node_modules/
 /website/.next/
 /website/out/

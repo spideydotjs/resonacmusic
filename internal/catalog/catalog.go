@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -165,6 +166,12 @@ func findPython() string {
 	candidates := []string{}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates,
+				filepath.Join(dir, "runtime", "Scripts", "python.exe"),
+				filepath.Join(dir, "..", "runtime", "Scripts", "python.exe"),
+			)
+		}
 		candidates = append(candidates,
 			filepath.Join(dir, "..", "runtime", "bin", "python"),
 			filepath.Join(dir, "..", "lib", "resona", "runtime", "bin", "python"),

@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -43,15 +42,15 @@ type Player interface {
 }
 
 type MPVPlayer struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	tmpDir  string
-	sock    string
-	conn    net.Conn
-	reader  *bufio.Reader
-	nextID  int
-	volume  float64
-	speed   float64
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	tmpDir    string
+	sock      string
+	conn      net.Conn
+	reader    *bufio.Reader
+	nextID    int
+	volume    float64
+	speed     float64
 	lastEOF   bool
 	lastError string
 }
@@ -65,7 +64,7 @@ func NewMPV() (*MPVPlayer, error) {
 	if err != nil {
 		return nil, err
 	}
-	sock := filepath.Join(tmpDir, "ipc.sock")
+	sock := mpvIPCPath(tmpDir)
 	cmd := exec.Command(mpvBin,
 		"--no-config",
 		"--load-scripts=no",
@@ -95,7 +94,7 @@ func NewMPV() (*MPVPlayer, error) {
 	var conn net.Conn
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("unix", sock, 150*time.Millisecond)
+		c, err := dialMPVIPC(sock, 150*time.Millisecond)
 		if err == nil {
 			conn = c
 			break
@@ -104,7 +103,7 @@ func NewMPV() (*MPVPlayer, error) {
 	}
 	if conn == nil {
 		_ = p.Close()
-		return nil, errors.New("timed out connecting to mpv IPC socket")
+		return nil, errors.New("timed out connecting to mpv IPC")
 	}
 	p.conn = conn
 	p.reader = bufio.NewReader(conn)

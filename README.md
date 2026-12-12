@@ -25,8 +25,29 @@ Terminal music client powered by Go, Charmbracelet (`bubbletea`, `bubbles`, `lip
 - Go (matching `go.mod`)
 - `mpv`
 - `python3` with `ytmusicapi` and `yt-dlp` (installed automatically via `./scripts/setup.sh` or `./scripts/install.sh`)
+- Release builds target Linux, macOS, and Windows; MPRIS2 media controls are currently Linux-only.
 
 ## Quick Start
+
+### Install a release
+
+After the first GitHub Release is published, install the prebuilt version with one command.
+
+Linux or macOS (amd64 / arm64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/spideydotjs/resonacmusic/main/scripts/get.sh | sh
+```
+
+Windows PowerShell (amd64 / arm64):
+
+```powershell
+irm https://raw.githubusercontent.com/spideydotjs/resonacmusic/main/scripts/get.ps1 | iex
+```
+
+You need `mpv` and Python 3 installed first. The installer verifies the release archive checksum, installs Resonac into your user directory, and creates a private Python environment for helper dependencies. See [release and platform details](docs/release-and-install.md).
+
+### Build from source
 
 ```bash
 # 1. Set up Python helper runtime

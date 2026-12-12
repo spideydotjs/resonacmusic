@@ -14,7 +14,7 @@ import (
 	"resonac/internal/tui"
 )
 
-const version = "0.12.0"
+var version = "0.12.0"
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print version and exit")
@@ -23,14 +23,14 @@ func main() {
 	searchQuery := flag.String("search", "", "Start on Search with query")
 	quality := flag.String("quality", "standard", "Streaming quality (standard or saver)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Resona CLI %s — Terminal music client powered by Charmbracelet Bubble Tea & Lip Gloss\n\n", version)
+		fmt.Fprintf(os.Stderr, "Resonac %s — terminal music player\n\n", version)
 		fmt.Fprintf(os.Stderr, "Usage:\n  resonac [flags] [search query]\n\nFlags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("Resona CLI %s\n", version)
+		fmt.Printf("Resonac %s\n", version)
 		return
 	}
 
