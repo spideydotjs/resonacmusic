@@ -209,3 +209,159 @@ func TestResponsiveLayoutBoundsAcrossSizes(t *testing.T) {
 		})
 	}
 }
+
+func clickAt(m Model, x, y int) (Model, tea.Cmd) {
+	next, cmd := m.Update(tea.MouseMsg{
+		X:      x,
+		Y:      y,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	return next.(Model), cmd
+}
+
+func findXZone(t *testing.T, zones []xZone, id string) xZone {
+	t.Helper()
+	for _, z := range zones {
+		if z.id == id {
+			return z
+		}
+	}
+	t.Fatalf("missing xZone %q in %+v", id, zones)
+	return xZone{}
+}
+
+func findRectZone(t *testing.T, zones []rectZone, id string) rectZone {
+	t.Helper()
+	for _, z := range zones {
+		if z.id == id {
+			return z
+		}
+	}
+	t.Fatalf("missing rectZone %q in %+v", id, zones)
+	return rectZone{}
+}
+
+func TestMouseAndTouchClicksAcrossUI(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	ply := &stubPlayer{volume: 80}
+	m := NewModel(catalog.NewClient(), ply, Options{})
+	nextM, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	m = nextM.(Model)
+
+	m.queue.PlaySingle(catalog.Track{ID: "t1", VideoID: "t1", Kind: "song", Title: "Heer", Artist: "Afusic", Seconds: 200, Available: true})
+	m.queue.Enqueue(catalog.Track{ID: "t2", VideoID: "t2", Kind: "song", Title: "Second", Artist: "Singer", Seconds: 180, Available: true}, false)
+	m.status = player.Status{Playing: true, Position: 10, Duration: 200}
+	m.lyrics = catalog.LyricsResult{
+		Source: "Synced",
+		Lines: []catalog.LyricLine{
+			{Start: 0, End: 5000, Text: "Line 1"},
+			{Start: 50000, End: 60000, Text: "Line 2"},
+		},
+	}
+
+	// 1. Header tab click: Search tab -> switches to TabSearch
+	_, hdrZones := m.headerLayout()
+	zSearch := findXZone(t, hdrZones, "tab:1")
+	m, _ = clickAt(m, zSearch.x0+1, 0)
+	if m.tab != TabSearch {
+		t.Fatalf("expected clicking Search tab to set TabSearch, got %v", m.tab)
+	}
+
+	// 2. Search filter chip click: Albums (filter:1)
+	subBar, subZones := m.subBarLayout()
+	lm := m.computeLayout(subBar)
+	zFilter := findRectZone(t, subZones, "filter:1")
+	m, _ = clickAt(m, zFilter.x0+1, zFilter.y)
+	if m.searchFilter != 1 {
+		t.Fatalf("expected filter click to select searchFilter=1, got %d", m.searchFilter)
+	}
+
+	// 3. Player card controls: Play/Pause, Autoplay, Shuffle, Progress seek
+	_, pZones, barX0, barW := m.playerLayout()
+	zPlay := findXZone(t, pZones, "play")
+	wasPaused := ply.paused
+	m, _ = clickAt(m, zPlay.x0, lm.playerY+1)
+	if ply.paused == wasPaused {
+		t.Fatalf("expected clicking player ▶/⏸ button to toggle pause")
+	}
+
+	zVol := findXZone(t, pZones, "vol")
+	m, _ = clickAt(m, zVol.x0+1, lm.playerY+1)
+	if !m.muted {
+		t.Fatalf("expected clicking VOL indicator to toggle mute on")
+	}
+	m, _ = clickAt(m, zVol.x0+1, lm.playerY+1)
+	if m.muted {
+		t.Fatalf("expected clicking VOL indicator again to unmute")
+	}
+	zAuto := findXZone(t, pZones, "auto")
+	m, _ = clickAt(m, zAuto.x0+1, lm.playerY+1)
+	if m.autoplay {
+		t.Fatalf("expected clicking [AUTO] badge to toggle autoplay off")
+	}
+
+	// Click middle of progress bar -> seeks near 50% of 200s = ~100s
+	midBarX := barX0 + barW/2
+	m, _ = clickAt(m, midBarX, lm.playerY+2)
+	if m.status.Position < 80 || m.status.Position > 120 {
+		t.Fatalf("expected clicking middle of progress bar to seek near ~100s, got %.1fs", m.status.Position)
+	}
+
+	// 4. Footer button click: vol-down (-) and focus (Tab)
+	_, fZones := m.footerLayout()
+	zVolDown := findXZone(t, fZones, "vol-down")
+	m, _ = clickAt(m, zVolDown.x0, lm.footerY)
+	if m.volume != 75 {
+		t.Fatalf("expected clicking footer '-' to reduce volume to 75, got %.0f", m.volume)
+	}
+
+	zFocus := findXZone(t, fZones, "focus")
+	m, _ = clickAt(m, zFocus.x0+1, lm.footerY)
+	if !m.focusQueue {
+		t.Fatalf("expected clicking footer Tab Focus to focus Queue")
+	}
+
+	// 5. Header Help button opens & click dismisses (clear transient toast first)
+	m.toastText = ""
+	_, hdrZones = m.headerLayout()
+	zHelp := findXZone(t, hdrZones, "right:help")
+	m, _ = clickAt(m, zHelp.x0+1, 0)
+	if !m.showHelp {
+		t.Fatalf("expected clicking ? Help in header to open help modal")
+	}
+	m, _ = clickAt(m, 10, 10)
+	if m.showHelp {
+		t.Fatalf("expected clicking help modal to close help")
+	}
+
+	// 6. Lyrics tab click seeks to synced line timestamp
+	_, hdrZones = m.headerLayout()
+	zLyrics := findXZone(t, hdrZones, "tab:3")
+	m, _ = clickAt(m, zLyrics.x0+1, 0)
+	if m.tab != TabLyrics {
+		t.Fatalf("expected clicking Lyrics tab to set TabLyrics, got %v", m.tab)
+	}
+	subBar, _ = m.subBarLayout()
+	lm = m.computeLayout(subBar)
+	headLines, _, _, _, _, _ := m.lyricsWindow(lm.paneInnerH)
+	lyricY := lm.bodyY + 1 + headLines + 1 // second line (Start: 50000ms = 50s)
+	m, _ = clickAt(m, 10, lyricY)
+	if m.status.Position != 50 {
+		t.Fatalf("expected clicking second lyric line to seek to 50s, got %.1fs", m.status.Position)
+	}
+
+	// 7. Queue pane item click plays second track (index 1)
+	m.queueCursor = 0
+	headQ, _, _, _, _, twoLine := m.queueListWindow(lm.paneInnerH)
+	qRowY := lm.bodyY + 1 + headQ
+	if twoLine {
+		qRowY += 2
+	} else {
+		qRowY += 1
+	}
+	m, _ = clickAt(m, lm.mainOuterW+4, qRowY)
+	if m.queue.Index != 1 {
+		t.Fatalf("expected clicking second queue item to switch queue.Index to 1, got %d", m.queue.Index)
+	}
+}
