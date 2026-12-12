@@ -3,6 +3,8 @@ name: Build and release Resonac
 on:
   pull_request:
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
