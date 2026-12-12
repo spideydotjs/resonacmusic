@@ -1,5 +1,10 @@
 # Build outputs & local Python runtime
 /build/
+/website/node_modules/
+/website/.next/
+/website/out/
+/website/next-env.d.ts
+/website/tsconfig.tsbuildinfo
 /runtime/
 **/__pycache__/
 *.py[cod]
@@ -22,3 +27,5 @@ settings.json
 .codex/
 .idea/
 .vscode/
+
+website/

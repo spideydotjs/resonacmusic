@@ -1,5 +1,17 @@
 # Resonic (`resonac`)
 
+## Landing page
+
+The project landing page is a Next.js App Router application in `website/`.
+
+```bash
+cd website
+npm install
+npm run dev
+```
+
+Then open [http://localhost:3000](http://localhost:3000).
+
 Terminal music client powered by Go, Charmbracelet (`bubbletea`, `bubbles`, `lipgloss`), `mpv`, and `ytmusicapi` / `yt-dlp`.
 
 ## Features
@@ -51,5 +63,9 @@ Flags:
 
 ## Author & License
 
-- **Author:** Firoj ([@spideydotjs](https://github.com/spideydotjs)) — `sonusid1325@gmail.com`
+- **Author:** Firoj ([@spideydotjs](https://github.com/spideydotjs))
+- **Website:** [sonusid.in](https://sonusid.in)
+- **Contact:** [firojsiddiquie.dev@gmail.com](mailto:firojsiddiquie.dev@gmail.com)
 - **License:** MIT (see [LICENSE](LICENSE))
+
+[![Sponsor Resonac](https://img.shields.io/badge/Sponsor-Resonac-c6ff65?logo=githubsponsors&logoColor=111111)](https://github.com/sponsors/spideydotjs)
