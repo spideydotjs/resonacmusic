@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"image"
+	"image/color"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -8,6 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"resonac/internal/catalog"
 	"resonac/internal/player"
@@ -344,7 +347,8 @@ func TestMouseAndTouchClicksAcrossUI(t *testing.T) {
 	}
 	subBar, _ = m.subBarLayout()
 	lm = m.computeLayout(subBar)
-	headLines, _, _, _, _, _ := m.lyricsWindow(lm.paneInnerH)
+	mainInnerW := max(16, lm.mainOuterW-4)
+	headLines, _, _, _, _, _ := m.lyricsWindow(mainInnerW, lm.paneInnerH)
 	lyricY := lm.bodyY + 1 + headLines + 1 // second line (Start: 50000ms = 50s)
 	m, _ = clickAt(m, 10, lyricY)
 	if m.status.Position != 50 {
@@ -353,7 +357,8 @@ func TestMouseAndTouchClicksAcrossUI(t *testing.T) {
 
 	// 7. Queue pane item click plays second track (index 1)
 	m.queueCursor = 0
-	headQ, _, _, _, _, twoLine := m.queueListWindow(lm.paneInnerH)
+	queueInnerW := max(16, lm.queueOuterW-4)
+	headQ, _, _, _, _, twoLine, _ := m.queueListWindow(queueInnerW, lm.paneInnerH)
 	qRowY := lm.bodyY + 1 + headQ
 	if twoLine {
 		qRowY += 2
@@ -437,5 +442,130 @@ func TestSettingsModalThemesAndPersistence(t *testing.T) {
 	m = nextM.(Model)
 	if m.showSettings {
 		t.Fatalf("expected Esc to close settings modal")
+	}
+}
+
+func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	// Build a smooth synthetic landscape 16:9 image with black letterbox bars + colorful square artwork center.
+	src := image.NewRGBA(image.Rect(0, 0, 160, 90))
+	for y := 0; y < 90; y++ {
+		for x := 0; x < 160; x++ {
+			if y < 12 || y >= 78 {
+				src.Set(x, y, color.RGBA{2, 2, 2, 255})
+			} else {
+				src.Set(x, y, color.RGBA{uint8(x * 255 / 160), uint8(y * 255 / 90), 210, 255})
+			}
+		}
+	}
+
+	th := Themes[0]
+	artLines := renderRoundedArt(src, 14, 7, th, th.Bg)
+	if len(artLines) != 7 {
+		t.Fatalf("expected 7 half-block art rows, got %d", len(artLines))
+	}
+	for i, ln := range artLines {
+		if gotW := ansi.StringWidth(ln); gotW != 14 {
+			t.Fatalf("art row %d expected display width 14, got %d", i, gotW)
+		}
+		if !strings.Contains(ln, "▀") {
+			t.Fatalf("expected Unicode half-block pixels in row %d", i)
+		}
+	}
+
+	// Verify model stores art, renders clean bounds on Home (Queue panel art) and Lyrics (Hero art), and persists Album Art toggle.
+	m := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{})
+	nextM, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	m = nextM.(Model)
+	m.queue.PlaySingle(catalog.Track{ID: "art1", VideoID: "art1", Kind: "song", Title: "Heer", Artist: "Afusic", Album: "Singles", Seconds: 196, Available: true})
+	m.art.SetImage("art1", src)
+
+	for _, tab := range []Tab{TabHome, TabLyrics} {
+		m.tab = tab
+		view := m.View()
+		if lipgloss.Height(view) != 28 {
+			t.Fatalf("tab %v expected height 28, got %d", tab, lipgloss.Height(view))
+		}
+		for r, ln := range strings.Split(view, "\n") {
+			if lipgloss.Width(ln) > 120 {
+				t.Fatalf("tab %v line %d exceeded 120 cols: %d", tab, r, lipgloss.Width(ln))
+			}
+		}
+		if !strings.Contains(view, "▀") {
+			t.Fatalf("expected half-block rounded album art on tab %v", tab)
+		}
+	}
+
+	// Toggle Album Art Off in Settings and verify persistence across NewModel
+	m.openSettings()
+	m.activateSettingsRow(len(Themes)) // Album Art row
+	if m.showArt {
+		t.Fatalf("expected toggling Album Art setting to turn showArt off")
+	}
+	reloaded := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{})
+	if reloaded.showArt {
+		t.Fatalf("expected Album Art=false to persist across restart")
+	}
+}
+
+func TestPlayerOnlyFocusViewWaveformAndClicks(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	ply := &stubPlayer{volume: 80}
+	m := NewModel(catalog.NewClient(), ply, Options{})
+	nextM, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 26})
+	m = nextM.(Model)
+	m.queue.PlaySingle(catalog.Track{ID: "p1", VideoID: "p1", Kind: "song", Title: "Midnight signal", Artist: "Resonac", Album: "Demo", Seconds: 222, Available: true})
+	m.status = player.Status{Playing: true, Position: 84, Duration: 222}
+
+	// Open Player-Only view via 'v' key
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	m = nextM.(Model)
+	if !m.playerOnly {
+		t.Fatalf("expected 'v' key to enter Player-Only view")
+	}
+
+	for _, sz := range [][2]int{{72, 20}, {96, 26}, {140, 36}} {
+		nextM, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		m = nextM.(Model)
+		view := m.View()
+		if gotH := lipgloss.Height(view); gotH != sz[1] {
+			t.Fatalf("size %dx%d expected height %d, got %d", sz[0], sz[1], sz[1], gotH)
+		}
+		for r, ln := range strings.Split(view, "\n") {
+			if lw := lipgloss.Width(ln); lw > sz[0] {
+				t.Fatalf("size %dx%d line %d exceeded width: %d", sz[0], sz[1], r, lw)
+			}
+		}
+		if !strings.Contains(view, "NOW PLAYING") || !strings.Contains(view, "Midnight signal") {
+			t.Fatalf("expected Player-Only view to render Now Playing metadata at %dx%d", sz[0], sz[1])
+		}
+		if !strings.Contains(view, "█") {
+			t.Fatalf("expected symmetric waveform blocks at %dx%d", sz[0], sz[1])
+		}
+	}
+
+	// Click play/pause pill & seek bar in Player-Only view
+	_, zones, barY, barX0, barW, _ := m.playerOnlyLayout()
+	zPlay := findRectZone(t, zones, "play")
+	wasPaused := ply.paused
+	m, _ = clickAt(m, zPlay.x0+1, zPlay.y)
+	if ply.paused == wasPaused {
+		t.Fatalf("expected clicking play pill in Player-Only view to toggle pause")
+	}
+	m, _ = clickAt(m, barX0+barW/2, barY)
+	if m.status.Position < 90 || m.status.Position > 130 {
+		t.Fatalf("expected clicking middle of Player-Only seek bar to seek near ~111s, got %.1fs", m.status.Position)
+	}
+
+	// Click [v] Full UI to exit back to normal view
+	_, zones, _, _, _, _ = m.playerOnlyLayout()
+	zExit := findRectZone(t, zones, "exit")
+	m, _ = clickAt(m, zExit.x0+1, zExit.y)
+	if m.playerOnly {
+		t.Fatalf("expected clicking [v] Full UI to exit Player-Only view")
 	}
 }

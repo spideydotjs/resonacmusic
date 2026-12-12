@@ -221,6 +221,7 @@ func ThemeByID(id string) (Theme, int) {
 type userSettings struct {
 	ThemeID string `json:"theme"`
 	Quality string `json:"quality,omitempty"`
+	ShowArt *bool  `json:"show_art,omitempty"`
 }
 
 func settingsFilePath() (string, error) {
