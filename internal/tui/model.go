@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1968,7 +1969,11 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 			sideBySideHero := leftW >= 42 && availHero >= 8
 			if sideBySideHero {
 				artRows := min(12, min(availHero-2, max(6, (leftW-20)/2)))
-				artCols := artRows * 2
+				artCols := squareArtCols(artRows)
+				if artCols > leftW-16 {
+					artRows = max(5, int(math.Floor(float64(leftW-16)/2.18)))
+					artCols = squareArtCols(artRows)
+				}
 				trackID := cur.ID
 				if !ok {
 					trackID = "__idle__"
@@ -2015,10 +2020,10 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 			} else {
 				// Stacked centered cover above metadata inside narrower left col
 				artRows := min(10, max(6, availHero-6))
-				artCols := artRows * 2
+				artCols := squareArtCols(artRows)
 				if artCols > leftW-2 {
-					artCols = max(8, ((leftW - 2) / 2) * 2)
-					artRows = artCols / 2
+					artRows = max(4, int(math.Floor(float64(leftW-2)/2.18)))
+					artCols = squareArtCols(artRows)
 				}
 				trackID := cur.ID
 				if !ok {
@@ -2158,7 +2163,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 			if artRows < 5 {
 				artRows = 5
 			}
-			artCols := artRows * 2
+			artCols := squareArtCols(artRows)
 			trackID := cur.ID
 			if !ok {
 				trackID = "__idle__"
@@ -3219,7 +3224,7 @@ func (m Model) lyricsArtSize(w, h int) (cols, rows int, show, showcase bool) {
 	hasLyrics := len(m.lyrics.Lines) > 0 || strings.TrimSpace(m.lyrics.Lyrics) != ""
 	if !hasLyrics && h >= 18 && w >= 46 {
 		rows = min(10, max(6, (h-7)/2))
-		cols = rows * 2
+		cols = squareArtCols(rows)
 		return cols, rows, true, true
 	}
 	rows = 7
@@ -3229,7 +3234,7 @@ func (m Model) lyricsArtSize(w, h int) (cols, rows int, show, showcase bool) {
 	if h >= 24 && w >= 66 {
 		rows = 9
 	}
-	cols = rows * 2
+	cols = squareArtCols(rows)
 	return cols, rows, true, false
 }
 
@@ -3678,7 +3683,7 @@ func (m Model) queueArtSize(w, h int) (cols, rows int, show bool) {
 	if _, hasCur := m.queue.Current(); !hasCur {
 		return 0, 0, false
 	}
-	return 10, 5, true
+	return squareArtCols(5), 5, true
 }
 
 func (m Model) queueListWindow(w, h int) (headLines, avail, footerReserve, start, end int, twoLine bool, queueHeadY int) {
@@ -4457,6 +4462,15 @@ func truncate(s string, maxWidth int) string {
 		out = ansi.Truncate(s, lim, "…")
 	}
 	return out
+}
+
+// squareArtCols converts a row height into terminal columns calibrated for monospace
+// ~2.18:1 cell height-to-width aspect ratio so album art renders as a true 1:1 square.
+func squareArtCols(rows int) int {
+	if rows <= 0 {
+		return 0
+	}
+	return max(4, int(math.Round(float64(rows)*2.18)))
 }
 
 func min(a, b int) int {

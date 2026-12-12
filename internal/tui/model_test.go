@@ -501,6 +501,14 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 		}
 	}
 
+	// Verify squareArtCols calibrates to ~2.18:1 monospace cell aspect ratio (no vertical stretch).
+	if got := squareArtCols(10); got != 22 {
+		t.Fatalf("expected squareArtCols(10)=22 for 1:1 square aspect ratio, got %d", got)
+	}
+	if got := squareArtCols(5); got != 11 {
+		t.Fatalf("expected squareArtCols(5)=11 for 1:1 square aspect ratio, got %d", got)
+	}
+
 	// Optional Octants mode (RESONA_ART_GLYPHS=octant) renders cleanly within exact bounds.
 	t.Setenv("RESONA_ART_GLYPHS", "octant")
 	octLines := renderOctantCard(src, 16, 8, th, th.Bg)
