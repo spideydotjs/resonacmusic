@@ -122,9 +122,9 @@ type Model struct {
 	playerOnly   bool
 	showHelp     bool
 	showSettings bool
-	waveTick     uint64
 
 	themeIdx       int
+	settingsTab    int
 	settingsCursor int
 
 	searchInput  textinput.Model
@@ -631,7 +631,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 
 	case tickMsg:
-		m.waveTick++
 		if m.toastText != "" && time.Now().After(m.toastTill) {
 			m.toastText = ""
 		}
@@ -856,6 +855,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
 		m.playerOnly = !m.playerOnly
 		return nil
 	case "/":
+		m.playerOnly = false
 		m.tab = TabSearch
 		m.focusQueue = false
 		m.inCollection = false
@@ -1048,6 +1048,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
 
 func (m *Model) switchTab(t Tab, focusSearch bool) tea.Cmd {
 	m.searchInput.Blur()
+	m.playerOnly = false
 	m.tab = t
 	m.focusQueue = t == TabQueue
 	switch t {
@@ -1547,6 +1548,7 @@ func (m *Model) handleQueuePaneClick(relX, relY, w, h int) tea.Cmd {
 func (m *Model) openSettings() {
 	m.searchInput.Blur()
 	m.showSettings = true
+	m.settingsTab = 0
 	m.settingsCursor = m.themeIdx
 }
 
@@ -1581,19 +1583,34 @@ func (m *Model) applyThemeByIndex(idx int, persist bool) {
 }
 
 func (m Model) settingsTotalRows() int {
-	// Themes + Album Art + View Mode + Quality + Autoplay + Shuffle + Repeat
-	return len(Themes) + 6
+	if m.settingsTab == 1 {
+		// Album Art + View Mode + Quality + Autoplay + Shuffle + Repeat
+		return 6
+	}
+	return len(Themes)
+}
+
+func (m *Model) switchSettingsTab(tab int) {
+	if tab != 0 && tab != 1 {
+		return
+	}
+	m.settingsTab = tab
+	if tab == 0 {
+		m.settingsCursor = m.themeIdx
+	} else {
+		m.settingsCursor = 0
+	}
 }
 
 func (m Model) settingsMetrics() (boxX0, boxY0, modalW, modalH, avail, start, end int) {
 	w := max(24, m.width)
 	h := max(12, m.height)
 	modalW = min(66, max(36, w-6))
-	modalH = min(22, max(10, h-4))
+	modalH = min(22, max(11, h-4))
 	boxX0 = max(0, (w-modalW)/2)
 	boxY0 = max(0, (h-modalH)/2)
-	// top border (1) + header (1) + divider (1) + footer hint (1) + bottom border (1)
-	avail = max(1, modalH-5)
+	// top border (1) + header (1) + tab bar (1) + divider (1) + footer hint (1) + bottom border (1)
+	avail = max(1, modalH-6)
 	total := m.settingsTotalRows()
 	if m.settingsCursor >= avail {
 		start = m.settingsCursor - avail + 1
@@ -1608,10 +1625,31 @@ func (m *Model) handleSettingsKey(key string) tea.Cmd {
 	case "esc", "o", "0", "q":
 		m.showSettings = false
 		return nil
+	case "1":
+		m.switchSettingsTab(0)
+		return nil
+	case "2":
+		m.switchSettingsTab(1)
+		return nil
+	case "tab":
+		m.switchSettingsTab((m.settingsTab + 1) % 2)
+		return nil
+	case "left", "h":
+		if m.settingsTab == 0 {
+			m.switchSettingsTab(1)
+			return nil
+		}
+		return m.activateSettingsRow(m.settingsCursor)
+	case "right", "l":
+		if m.settingsTab == 0 {
+			m.switchSettingsTab(1)
+			return nil
+		}
+		return m.activateSettingsRow(m.settingsCursor)
 	case "up", "k":
 		if m.settingsCursor > 0 {
 			m.settingsCursor--
-			if m.settingsCursor < len(Themes) {
+			if m.settingsTab == 0 {
 				m.applyThemeByIndex(m.settingsCursor, true)
 			}
 		}
@@ -1619,12 +1657,12 @@ func (m *Model) handleSettingsKey(key string) tea.Cmd {
 	case "down", "j":
 		if m.settingsCursor+1 < total {
 			m.settingsCursor++
-			if m.settingsCursor < len(Themes) {
+			if m.settingsTab == 0 {
 				m.applyThemeByIndex(m.settingsCursor, true)
 			}
 		}
 		return nil
-	case "enter", " ", "right", "left":
+	case "enter", " ":
 		return m.activateSettingsRow(m.settingsCursor)
 	}
 	return nil
@@ -1637,7 +1675,7 @@ func (m *Model) handleSettingsMouse(msg tea.MouseMsg) tea.Cmd {
 	if msg.Button == tea.MouseButtonWheelUp {
 		if m.settingsCursor > 0 {
 			m.settingsCursor--
-			if m.settingsCursor < len(Themes) {
+			if m.settingsTab == 0 {
 				m.applyThemeByIndex(m.settingsCursor, true)
 			}
 		}
@@ -1646,7 +1684,7 @@ func (m *Model) handleSettingsMouse(msg tea.MouseMsg) tea.Cmd {
 	if msg.Button == tea.MouseButtonWheelDown {
 		if m.settingsCursor+1 < total {
 			m.settingsCursor++
-			if m.settingsCursor < len(Themes) {
+			if m.settingsTab == 0 {
 				m.applyThemeByIndex(m.settingsCursor, true)
 			}
 		}
@@ -1661,12 +1699,22 @@ func (m *Model) handleSettingsMouse(msg tea.MouseMsg) tea.Cmd {
 		m.showSettings = false
 		return nil
 	}
-	// Clicking top-right [× Close] or bottom hint
+	// Clicking top-right [× Close]
 	if msg.Y == boxY0+1 && msg.X >= boxX0+modalW-12 {
 		m.showSettings = false
 		return nil
 	}
-	listY0 := boxY0 + 3
+	// Clicking tab bar row (boxY0 + 2): "1 Themes" vs "2 General"
+	if msg.Y == boxY0+2 {
+		innerX := boxX0 + 2
+		if msg.X >= innerX && msg.X < innerX+11 {
+			m.switchSettingsTab(0)
+		} else if msg.X >= innerX+12 && msg.X < innerX+24 {
+			m.switchSettingsTab(1)
+		}
+		return nil
+	}
+	listY0 := boxY0 + 4
 	if msg.Y >= listY0 && msg.Y < listY0+(end-start) {
 		idx := start + (msg.Y - listY0)
 		m.settingsCursor = idx
@@ -1676,12 +1724,14 @@ func (m *Model) handleSettingsMouse(msg tea.MouseMsg) tea.Cmd {
 }
 
 func (m *Model) activateSettingsRow(idx int) tea.Cmd {
-	if idx >= 0 && idx < len(Themes) {
-		m.applyThemeByIndex(idx, true)
-		m.setToast("Theme: "+Themes[idx].Name, false)
+	if m.settingsTab == 0 {
+		if idx >= 0 && idx < len(Themes) {
+			m.applyThemeByIndex(idx, true)
+			m.setToast("Theme: "+Themes[idx].Name, false)
+		}
 		return nil
 	}
-	switch idx - len(Themes) {
+	switch idx {
 	case 0:
 		m.showArt = !m.showArt
 		m.persistSettings()
@@ -1728,7 +1778,7 @@ func bgSpan(s string, bg lipgloss.Color) string {
 	return lipgloss.NewStyle().Background(bg).Render(s)
 }
 
-func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX0, barW, waveEndY int) {
+func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX0, barW int) {
 	w := max(24, m.width)
 	h := max(12, m.height)
 	th := m.styles.Theme
@@ -1746,11 +1796,13 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 		} else {
 			artist = "Resona"
 		}
-		album = cur.Album
+		if cur.Album != "" && !strings.EqualFold(strings.TrimSpace(cur.Album), strings.TrimSpace(cur.Title)) {
+			album = cur.Album
+		}
 	}
 
 	kickerText := "NOW PLAYING / RESONA"
-	if innerW < 40 {
+	if innerW < 42 {
 		kickerText = "NOW PLAYING"
 	}
 	kicker := lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Bold(true).Render(kickerText)
@@ -1760,12 +1812,14 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 		label string
 	}
 	tBtns := []topBtn{
+		{id: "lyrics", label: "[4] Lyrics"},
 		{id: "exit", label: "[v] Full UI"},
 		{id: "settings", label: "[o] Settings"},
 		{id: "help", label: "[?] Help"},
 	}
-	if innerW < 62 {
+	if innerW < 68 {
 		tBtns = []topBtn{
+			{id: "lyrics", label: "[4]"},
 			{id: "exit", label: "[v]"},
 			{id: "settings", label: "[o]"},
 			{id: "help", label: "[?]"},
@@ -1790,15 +1844,21 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 
 	lines := make([]string, 0, innerH)
 	lines = append(lines, topLine)
-	if innerH >= 15 {
-		lines = append(lines, "")
-	}
 
-	// Hero Artwork + Track Metadata block
-	if m.showArt && innerH >= 14 && innerW >= 36 {
-		artRows := 6
-		if innerH >= 20 && innerW >= 54 {
-			artRows = 8
+	barRelY := max(6, innerH-3)
+	if innerH < 12 {
+		barRelY = max(5, innerH-2)
+	}
+	hintRelY := innerH - 1
+	availHero := barRelY - len(lines)
+
+	// Hero Artwork + Track Metadata block (spacious, centered vertically without waveform clutter)
+	if m.showArt && availHero >= 8 && innerW >= 42 {
+		maxRowsByH := min(12, availHero-2)
+		maxRowsByW := max(5, (innerW-24)/2)
+		artRows := min(maxRowsByH, maxRowsByW)
+		if artRows < 5 {
+			artRows = 5
 		}
 		artCols := artRows * 2
 		trackID := cur.ID
@@ -1806,8 +1866,13 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 			trackID = "__idle__"
 		}
 		artLines := m.art.Render(trackID, artCols, artRows, th, th.Bg)
-		infoW := max(10, innerW-artCols-3)
 
+		padAbove := max(1, (availHero-artRows)/2)
+		for p := 0; p < padAbove; p++ {
+			lines = append(lines, "")
+		}
+
+		infoW := max(12, innerW-artCols-4)
 		var badgeStr strings.Builder
 		var badgeSegs []struct {
 			id  string
@@ -1857,10 +1922,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 		}
 
 		heroBaseY := 1 + len(lines)
-		padTop := 0
-		if artRows >= 7 {
-			padTop = 1
-		}
+		padTop := max(0, (artRows-5)/2)
 		metaRows := make([]string, artRows)
 		rowTitle := padTop
 		rowArtist := padTop + 1
@@ -1869,7 +1931,10 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 		if album == "" {
 			rowBadges = padTop + 2
 		}
-		metaRows[rowTitle] = lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, infoW))
+		rowAction := rowBadges + 2
+		if rowTitle < artRows {
+			metaRows[rowTitle] = lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, infoW))
+		}
 		if rowArtist < artRows {
 			metaRows[rowArtist] = m.styles.Muted.Render(truncate(artist, infoW))
 		}
@@ -1878,7 +1943,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 		}
 		if rowBadges < artRows {
 			metaRows[rowBadges] = truncate(badgeStr.String(), infoW)
-			bx := 2 + artCols + 3
+			bx := 2 + artCols + 4
 			for _, bs := range badgeSegs {
 				bx += bs.gap
 				bw := ansi.StringWidth(bs.s)
@@ -1888,46 +1953,26 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 				bx += bw
 			}
 		}
+		if rowAction < artRows {
+			lyrChip := lipgloss.NewStyle().Foreground(th.OnAccent).Background(th.Accent).Bold(true).Padding(0, 1).Render("4 Lyrics")
+			zones = append(zones, rectZone{id: "lyrics", y: heroBaseY + rowAction, x0: 2 + artCols + 4, x1: 2 + artCols + 4 + ansi.StringWidth(lyrChip)})
+			metaRows[rowAction] = lyrChip
+		}
 
 		for r := 0; r < artRows; r++ {
 			zones = append(zones, rectZone{id: "lyrics", y: heroBaseY + r, x0: 2, x1: 2 + artCols})
-			lines = append(lines, artLines[r]+bgSpan("   ", th.Bg)+metaRows[r])
+			lines = append(lines, artLines[r]+bgSpan("    ", th.Bg)+metaRows[r])
 		}
 	} else {
-		lines = append(lines, lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, innerW)))
-		lines = append(lines, m.styles.Muted.Render(truncate(artist, innerW)))
-	}
-
-	// Reserve bottom 3 rows: blank spacer, transport/progress row, hints row
-	barRelY := max(len(lines)+1, innerH-3)
-	if innerH < 12 {
-		barRelY = max(len(lines), innerH-2)
-	}
-	hintRelY := innerH - 1
-
-	waveArea := barRelY - len(lines)
-	waveRows := 0
-	switch {
-	case waveArea >= 9:
-		waveRows = 7
-	case waveArea >= 7:
-		waveRows = 5
-	case waveArea >= 5:
-		waveRows = 3
-	}
-	if waveRows > 0 {
-		padAbove := max(0, (waveArea-waveRows)/2)
+		padAbove := max(1, (availHero-3)/2)
 		for p := 0; p < padAbove; p++ {
 			lines = append(lines, "")
 		}
-		waveW := max(16, min(innerW-2, 88))
-		wavePad := bgSpan(strings.Repeat(" ", max(0, (innerW-waveW)/2)), th.Bg)
-		phase := m.status.Position*3.2 + float64(m.waveTick)*0.35
-		waveLines := renderSymmetricWaveform(waveW, waveRows, phase, m.status.Playing || m.resolving, th, th.Bg)
-		for _, wl := range waveLines {
-			lines = append(lines, wavePad+wl)
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(title, innerW)))
+		lines = append(lines, m.styles.Muted.Render(truncate(artist, innerW)))
+		if album != "" {
+			lines = append(lines, m.styles.Muted.Render(truncate(album, innerW)))
 		}
-		waveEndY = 1 + len(lines)
 	}
 
 	for len(lines) < barRelY {
@@ -2022,7 +2067,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 	for i := range box {
 		box[i] += "\x1b[K"
 	}
-	return strings.Join(box, "\n"), zones, barY, barX0, barW, waveEndY
+	return strings.Join(box, "\n"), zones, barY, barX0, barW
 }
 
 func (m *Model) handlePlayerOnlyMouse(msg tea.MouseMsg) tea.Cmd {
@@ -2041,7 +2086,7 @@ func (m *Model) handlePlayerOnlyMouse(msg tea.MouseMsg) tea.Cmd {
 		return nil
 	}
 
-	_, zones, barY, barX0, barW, waveEndY := m.playerOnlyLayout()
+	_, zones, barY, barX0, barW := m.playerOnlyLayout()
 	if msg.Y == barY && barW > 0 && msg.X >= barX0 && msg.X < barX0+barW {
 		if dur := m.effectiveDuration(); dur > 0 {
 			ratio := 0.0
@@ -2083,11 +2128,6 @@ func (m *Model) handlePlayerOnlyMouse(msg tea.MouseMsg) tea.Cmd {
 		m.showHelp = true
 	case "exit":
 		m.playerOnly = false
-	default:
-		// Tapping anywhere in the waveform region toggles play/pause for effortless touch response
-		if waveEndY > 0 && msg.Y >= barY-8 && msg.Y < waveEndY {
-			m.togglePause()
-		}
 	}
 	return nil
 }
@@ -2310,7 +2350,7 @@ func (m Model) View() string {
 	}
 
 	if m.playerOnly {
-		s, _, _, _, _, _ := m.playerOnlyLayout()
+		s, _, _, _, _ := m.playerOnlyLayout()
 		return s
 	}
 
@@ -2391,17 +2431,26 @@ func (m Model) renderSettingsView() string {
 		return lipgloss.NewStyle().Background(th.Surface).Render(strings.Repeat(" ", n))
 	}
 
-	headLeft := surf(th.Accent, true, "⚙  SETTINGS · THEMES")
+	headLeft := surf(th.Accent, true, "⚙  SETTINGS")
 	headRight := surf(th.Muted, false, "[× Close]")
 	headGap := max(1, innerW-ansi.StringWidth(headLeft)-ansi.StringWidth(headRight))
 	headLine := headLeft + surfBg(headGap) + headRight
+
+	tabThemes := m.styles.TabInactive.Render("1 Themes")
+	tabGeneral := m.styles.TabInactive.Render("2 General")
+	if m.settingsTab == 0 {
+		tabThemes = m.styles.TabActive.Render("1 Themes")
+	} else {
+		tabGeneral = m.styles.TabActive.Render("2 General")
+	}
+	tabLine := tabThemes + surfBg(1) + tabGeneral + surfBg(max(0, innerW-ansi.StringWidth(tabThemes)-1-ansi.StringWidth(tabGeneral)))
 	divider := surf(th.Border, false, strings.Repeat("─", innerW))
 
-	content := []string{headLine, divider}
+	content := []string{headLine, tabLine, divider}
 
 	for i := start; i < end; i++ {
 		selected := i == m.settingsCursor
-		if i < len(Themes) {
+		if m.settingsTab == 0 {
 			t := Themes[i]
 			active := i == m.themeIdx
 			bullet := "○ "
@@ -2439,7 +2488,7 @@ func (m Model) renderSettingsView() string {
 		} else {
 			label := ""
 			val := ""
-			switch i - len(Themes) {
+			switch i {
 			case 0:
 				label = "Album Art"
 				if m.showArt {
@@ -2496,7 +2545,7 @@ func (m Model) renderSettingsView() string {
 	for len(content) < modalH-3 {
 		content = append(content, surfBg(innerW))
 	}
-	hintText := truncate("↑ ↓ Theme/Move   Enter/Click Toggle   Esc Close", innerW)
+	hintText := truncate("Tab / ← → Switch tab   ↑ ↓ Move   Enter Toggle   Esc Close", innerW)
 	content = append(content, surf(th.Muted, false, hintText)+surfBg(max(0, innerW-ansi.StringWidth(hintText))))
 
 	box := renderRoundedBox(content, modalW, modalH, boxX0+1, th.Accent, th.Surface)

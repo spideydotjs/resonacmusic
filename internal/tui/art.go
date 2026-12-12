@@ -242,6 +242,7 @@ func renderRoundedArt(img image.Image, cols, rows int, th Theme, bgColor lipglos
 	}
 
 	pixels := make([]rgb, pxW*pxH)
+	alphas := make([]float64, pxW*pxH)
 	for py := 0; py < pxH; py++ {
 		for px := 0; px < pxW; px++ {
 			var src rgb
@@ -262,40 +263,54 @@ func renderRoundedArt(img image.Image, cols, rows int, th Theme, bgColor lipglos
 				}
 			}
 
-			// 4x4 sub-pixel signed-distance-field anti-aliasing for rounded corners + subtle rim sheen.
+			// Crisp sub-pixel signed-distance-field anti-aliasing for smooth rounded corners.
 			cx := float64(px) + 0.5 - halfW
 			cy := float64(py) + 0.5 - halfH
-			const aa = 4
-			covered := 0
-			for sy := 0; sy < aa; sy++ {
-				oy := (float64(sy)+0.5)/float64(aa) - 0.5
-				for sx := 0; sx < aa; sx++ {
-					ox := (float64(sx)+0.5)/float64(aa) - 0.5
-					if sdRoundedBox(cx+ox, cy+oy, halfW, halfH, radius) <= 0 {
-						covered++
-					}
-				}
+			d := sdRoundedBox(cx, cy, halfW-0.15, halfH-0.15, radius)
+			alpha := (0.55 - d) / 1.10
+			if alpha < 0 {
+				alpha = 0
+			} else if alpha > 1 {
+				alpha = 1
 			}
-			alpha := float64(covered) / float64(aa*aa)
-			dCenter := sdRoundedBox(cx, cy, halfW, halfH, radius)
-			if alpha > 0 && dCenter > -0.95 {
-				rim := math.Max(0, 1.0-math.Abs(dCenter+0.35)/0.65)
-				src = blendGamma(borderCol, src, 0.26*rim)
+			// Smoothstep makes rounded edges clean without jagged corners
+			alpha = alpha * alpha * (3 - 2*alpha)
+			if alpha > 0.04 && d > -0.95 {
+				rim := math.Max(0, 1.0-math.Abs(d+0.30)/0.65)
+				src = blendGamma(borderCol, src, 0.28*rim)
 			}
+			alphas[py*pxW+px] = alpha
 			pixels[py*pxW+px] = blendGamma(src, bg, alpha)
 		}
 	}
 
+	bgR, bgG, bgB := clampByte(bg.r), clampByte(bg.g), clampByte(bg.b)
 	out := make([]string, 0, rows)
 	for ry := 0; ry < rows; ry++ {
 		var sb strings.Builder
 		for cx := 0; cx < cols; cx++ {
-			top := pixels[(2*ry)*pxW+cx]
-			bot := pixels[(2*ry+1)*pxW+cx]
-			fmt.Fprintf(&sb, "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm▀",
-				clampByte(top.r), clampByte(top.g), clampByte(top.b),
-				clampByte(bot.r), clampByte(bot.g), clampByte(bot.b),
-			)
+			tIdx := (2*ry)*pxW + cx
+			bIdx := (2*ry+1)*pxW + cx
+			topA := alphas[tIdx]
+			botA := alphas[bIdx]
+			if topA <= 0.02 && botA <= 0.02 {
+				// Pure background outer corner: avoid emitting ▀ so terminals show zero glyph seams
+				fmt.Fprintf(&sb, "\x1b[48;2;%d;%d;%dm ", bgR, bgG, bgB)
+				continue
+			}
+			top := pixels[tIdx]
+			bot := pixels[bIdx]
+			tr, tg, tb := clampByte(top.r), clampByte(top.g), clampByte(top.b)
+			br, bgc, bb := clampByte(bot.r), clampByte(bot.g), clampByte(bot.b)
+			if math.Abs(float64(int(tr)-int(br)))+math.Abs(float64(int(tg)-int(bgc)))+math.Abs(float64(int(tb)-int(bb))) <= 9 {
+				// Solid matching top/bottom pixel: space with background eliminates horizontal VTE half-block seams
+				ar := uint8((int(tr) + int(br)) / 2)
+				ag := uint8((int(tg) + int(bgc)) / 2)
+				ab := uint8((int(tb) + int(bb)) / 2)
+				fmt.Fprintf(&sb, "\x1b[48;2;%d;%d;%dm ", ar, ag, ab)
+				continue
+			}
+			fmt.Fprintf(&sb, "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm▀", tr, tg, tb, br, bgc, bb)
 		}
 		sb.WriteString("\x1b[0m")
 		out = append(out, sb.String())
@@ -451,81 +466,6 @@ func (s *artStore) Render(trackID string, cols, rows int, th Theme, bg lipgloss.
 		return lines
 	}
 	return renderRoundedArt(nil, cols, rows, th, bg)
-}
-
-// renderSymmetricWaveform draws a centered, mirror-symmetric half-block audio waveform bar strip.
-func renderSymmetricWaveform(width, rows int, phase float64, playing bool, th Theme, bg lipgloss.Color) []string {
-	if width < 6 || rows < 3 {
-		return nil
-	}
-	if rows%2 == 0 {
-		rows--
-	}
-	mid := rows / 2
-	barCount := max(4, (width+1)/2)
-
-	amps := make([]float64, barCount)
-	for i := 0; i < barCount; i++ {
-		u := float64(i) / float64(max(1, barCount-1))
-		swell := 0.50 + 0.50*math.Sin(u*7.4-phase*0.85+0.4)
-		pulse := 0.50 + 0.50*math.Sin(u*18.2+phase*2.15)
-		fine := 0.50 + 0.50*math.Cos(u*33.0-phase*3.45)
-		raw := 0.14 + 0.86*(0.50*swell+0.32*pulse+0.18*fine)
-		edge := 0.36 + 0.64*math.Sin(math.Pi*u)
-		hNorm := raw * edge
-		if !playing {
-			hNorm = 0.08 + 0.22*hNorm
-		}
-		amps[i] = hNorm * (float64(mid) + 0.90)
-	}
-
-	barStyle := lipgloss.NewStyle().Foreground(th.Accent).Background(bg)
-	spaceStyle := lipgloss.NewStyle().Background(bg)
-	trail := max(0, width-(barCount*2-1))
-
-	out := make([]string, 0, rows)
-	for r := 0; r < rows; r++ {
-		var sb strings.Builder
-		for i := 0; i < barCount; i++ {
-			amp := amps[i]
-			ch := " "
-			switch {
-			case r == mid:
-				if amp >= 0.48 {
-					ch = "█"
-				} else {
-					ch = "▪"
-				}
-			case r < mid:
-				dist := float64(mid - r)
-				if amp >= dist+0.82 {
-					ch = "█"
-				} else if amp >= dist+0.18 {
-					ch = "▄"
-				}
-			default:
-				dist := float64(r - mid)
-				if amp >= dist+0.82 {
-					ch = "█"
-				} else if amp >= dist+0.18 {
-					ch = "▀"
-				}
-			}
-			if ch == " " {
-				sb.WriteString(spaceStyle.Render(" "))
-			} else {
-				sb.WriteString(barStyle.Render(ch))
-			}
-			if i+1 < barCount {
-				sb.WriteString(spaceStyle.Render(" "))
-			}
-		}
-		if trail > 0 {
-			sb.WriteString(spaceStyle.Render(strings.Repeat(" ", trail)))
-		}
-		out = append(out, sb.String())
-	}
-	return out
 }
 
 // Placeholder helper for unused color.Color import check

@@ -421,9 +421,21 @@ func TestSettingsModalThemesAndPersistence(t *testing.T) {
 	// Click Catppuccin Latte (index 4 in Themes) inside the modal
 	boxX0, boxY0, _, _, _, start, _ := m.settingsMetrics()
 	latteRow := 4
-	m, _ = clickAt(m, boxX0+6, boxY0+3+(latteRow-start))
+	m, _ = clickAt(m, boxX0+6, boxY0+4+(latteRow-start))
 	if m.styles.Theme.ID != "catppuccin-latte" || !m.styles.Theme.IsLight {
 		t.Fatalf("expected clicking Catppuccin Latte row to activate light theme, got %+v", m.styles.Theme.ID)
+	}
+
+	// Switch to General tab via Tab key and back via '1' key without scrolling past all themes
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = nextM.(Model)
+	if m.settingsTab != 1 || m.settingsTotalRows() != 6 {
+		t.Fatalf("expected Tab in settings to switch to General tab (6 rows), got tab=%d rows=%d", m.settingsTab, m.settingsTotalRows())
+	}
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	m = nextM.(Model)
+	if m.settingsTab != 0 {
+		t.Fatalf("expected '1' in settings to switch back to Themes tab, got %d", m.settingsTab)
 	}
 
 	// Reload fresh model and confirm theme persisted
@@ -470,8 +482,8 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 		if gotW := ansi.StringWidth(ln); gotW != 14 {
 			t.Fatalf("art row %d expected display width 14, got %d", i, gotW)
 		}
-		if !strings.Contains(ln, "▀") {
-			t.Fatalf("expected Unicode half-block pixels in row %d", i)
+		if !strings.Contains(ln, "48;2;") {
+			t.Fatalf("expected TrueColor ANSI pixel art in row %d", i)
 		}
 	}
 
@@ -493,16 +505,21 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 				t.Fatalf("tab %v line %d exceeded 120 cols: %d", tab, r, lipgloss.Width(ln))
 			}
 		}
-		if !strings.Contains(view, "▀") {
-			t.Fatalf("expected half-block rounded album art on tab %v", tab)
+		if !strings.Contains(view, "48;2;") {
+			t.Fatalf("expected TrueColor album art on tab %v", tab)
 		}
 	}
 
-	// Toggle Album Art Off in Settings and verify persistence across NewModel
+	// Open Settings, click General tab directly, toggle Album Art Off, verify persistence across NewModel
 	m.openSettings()
-	m.activateSettingsRow(len(Themes)) // Album Art row
+	boxX0, boxY0, _, _, _, _, _ := m.settingsMetrics()
+	m, _ = clickAt(m, boxX0+15, boxY0+2) // "2 General" tab
+	if m.settingsTab != 1 {
+		t.Fatalf("expected clicking 2 General tab in settings to switch to tab 1, got %d", m.settingsTab)
+	}
+	m, _ = clickAt(m, boxX0+6, boxY0+4) // Row 0 in General tab: Album Art
 	if m.showArt {
-		t.Fatalf("expected toggling Album Art setting to turn showArt off")
+		t.Fatalf("expected clicking Album Art row to turn showArt off")
 	}
 	reloaded := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{})
 	if reloaded.showArt {
@@ -510,7 +527,7 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 	}
 }
 
-func TestPlayerOnlyFocusViewWaveformAndClicks(t *testing.T) {
+func TestPlayerOnlyFocusViewAndLyricsSwitch(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 
@@ -518,7 +535,7 @@ func TestPlayerOnlyFocusViewWaveformAndClicks(t *testing.T) {
 	m := NewModel(catalog.NewClient(), ply, Options{})
 	nextM, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 26})
 	m = nextM.(Model)
-	m.queue.PlaySingle(catalog.Track{ID: "p1", VideoID: "p1", Kind: "song", Title: "Midnight signal", Artist: "Resonac", Album: "Demo", Seconds: 222, Available: true})
+	m.queue.PlaySingle(catalog.Track{ID: "p1", VideoID: "p1", Kind: "song", Title: "Midnight signal", Artist: "Resonac", Album: "Midnight signal", Seconds: 222, Available: true})
 	m.status = player.Status{Playing: true, Position: 84, Duration: 222}
 
 	// Open Player-Only view via 'v' key
@@ -543,13 +560,10 @@ func TestPlayerOnlyFocusViewWaveformAndClicks(t *testing.T) {
 		if !strings.Contains(view, "NOW PLAYING") || !strings.Contains(view, "Midnight signal") {
 			t.Fatalf("expected Player-Only view to render Now Playing metadata at %dx%d", sz[0], sz[1])
 		}
-		if !strings.Contains(view, "█") {
-			t.Fatalf("expected symmetric waveform blocks at %dx%d", sz[0], sz[1])
-		}
 	}
 
 	// Click play/pause pill & seek bar in Player-Only view
-	_, zones, barY, barX0, barW, _ := m.playerOnlyLayout()
+	_, zones, barY, barX0, barW := m.playerOnlyLayout()
 	zPlay := findRectZone(t, zones, "play")
 	wasPaused := ply.paused
 	m, _ = clickAt(m, zPlay.x0+1, zPlay.y)
@@ -561,8 +575,17 @@ func TestPlayerOnlyFocusViewWaveformAndClicks(t *testing.T) {
 		t.Fatalf("expected clicking middle of Player-Only seek bar to seek near ~111s, got %.1fs", m.status.Position)
 	}
 
-	// Click [v] Full UI to exit back to normal view
-	_, zones, _, _, _, _ = m.playerOnlyLayout()
+	// Pressing '4' from Player-Only view opens Lyrics directly
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
+	m = nextM.(Model)
+	if m.playerOnly || m.tab != TabLyrics {
+		t.Fatalf("expected pressing '4' in Player-Only view to exit to TabLyrics, got playerOnly=%v tab=%v", m.playerOnly, m.tab)
+	}
+
+	// Re-enter via 'v' then exit via [v] Full UI click
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	m = nextM.(Model)
+	_, zones, _, _, _ = m.playerOnlyLayout()
 	zExit := findRectZone(t, zones, "exit")
 	m, _ = clickAt(m, zExit.x0+1, zExit.y)
 	if m.playerOnly {
