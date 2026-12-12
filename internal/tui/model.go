@@ -1966,7 +1966,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 		if m.artMode != ArtOff && availHero >= 8 {
 			sideBySideHero := leftW >= 42 && availHero >= 8
 			if sideBySideHero {
-				artRows := min(10, min(availHero-2, max(5, (leftW-20)/2)))
+				artRows := min(12, min(availHero-2, max(6, (leftW-20)/2)))
 				artCols := artRows * 2
 				trackID := cur.ID
 				if !ok {
@@ -2013,7 +2013,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 				heroStart = padAbove + artRows
 			} else {
 				// Stacked centered cover above metadata inside narrower left col
-				artRows := min(8, max(5, availHero-6))
+				artRows := min(10, max(6, availHero-6))
 				artCols := artRows * 2
 				if artCols > leftW-2 {
 					artCols = max(8, ((leftW - 2) / 2) * 2)
@@ -3203,9 +3203,12 @@ func (m Model) lyricsArtSize(w, h int) (cols, rows int, show, showcase bool) {
 		cols = rows * 2
 		return cols, rows, true, true
 	}
-	rows = 6
-	if h >= 20 && w >= 54 {
-		rows = 7
+	rows = 7
+	if h >= 19 && w >= 54 {
+		rows = 8
+	}
+	if h >= 24 && w >= 66 {
+		rows = 9
 	}
 	cols = rows * 2
 	return cols, rows, true, false

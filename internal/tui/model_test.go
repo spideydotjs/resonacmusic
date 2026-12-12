@@ -474,6 +474,34 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 	}
 
 	th := Themes[0]
+	// Auto mode in text terminals renders 4x subpixel Octants inside a crisp vector-rounded card (zero jagged corner pixels).
+	t.Setenv("RESONA_KITTY_ART", "0")
+	t.Setenv("RESONA_ART_GLYPHS", "octant")
+	octLines := renderOctantCard(src, 16, 8, th, th.Bg)
+	if len(octLines) != 8 {
+		t.Fatalf("expected 8 octant art rows, got %d", len(octLines))
+	}
+	if !strings.Contains(ansi.Strip(octLines[0]), "╭") || !strings.Contains(ansi.Strip(octLines[len(octLines)-1]), "╰") {
+		t.Fatalf("expected crisp vector rounded card frame around octant album art")
+	}
+	for i, ln := range octLines {
+		if gotW := ansi.StringWidth(ln); gotW != 16 {
+			t.Fatalf("octant art row %d expected display width 16, got %d", i, gotW)
+		}
+	}
+
+	// Smooth Cover mode renders a pure zero-pixelation vector album sleeve card.
+	smoothLines := renderSmoothPaletteCover(src, 14, 7, th, th.Bg)
+	if len(smoothLines) != 7 || !strings.Contains(ansi.Strip(strings.Join(smoothLines, "\n")), "◉") {
+		t.Fatalf("expected crisp vector vinyl emblem inside Smooth Cover card")
+	}
+	for i, ln := range smoothLines {
+		if gotW := ansi.StringWidth(ln); gotW != 14 {
+			t.Fatalf("smooth art row %d expected display width 14, got %d", i, gotW)
+		}
+	}
+
+	// Classic Pixel Blocks mode still renders half-blocks cleanly.
 	artLines := renderRoundedArt(src, 14, 7, th, th.Bg)
 	if len(artLines) != 7 {
 		t.Fatalf("expected 7 half-block art rows, got %d", len(artLines))

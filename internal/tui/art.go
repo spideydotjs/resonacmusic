@@ -89,6 +89,27 @@ func supportsKittyGraphics() bool {
 	return strings.Contains(term, "kitty") || prog == "ghostty" || prog == "wezterm"
 }
 
+func supportsOctants() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RESONA_ART_GLYPHS"))) {
+	case "quad", "quadrants", "blocks":
+		return false
+	case "octant", "octants":
+		return true
+	}
+	if supportsKittyGraphics() {
+		return true
+	}
+	prog := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+	term := strings.ToLower(os.Getenv("TERM"))
+	if prog == "kgx" || strings.Contains(term, "foot") {
+		return true
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("VTE_VERSION"))); err == nil && v >= 8000 {
+		return true
+	}
+	return false
+}
+
 type rgb struct {
 	r, g, b float64
 }
@@ -401,45 +422,260 @@ func applyRoundedMask(srcPixels []rgb, pxW, pxH int, th Theme, bg rgb) ([]rgb, [
 	return pixels, alphas
 }
 
-// renderSmoothPaletteCover renders a silky-smooth, zero-mosaic rounded vinyl/sleeve card
-// tinted with the real album artwork's extracted dominant and vibrant colors.
+var (
+	octantRunes    [256]rune
+	quadrantRunes  = [16]rune{' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█'}
+	vteOctantMasks = [230]uint8{
+		0x04, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17,
+		0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+		0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+		0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a,
+		0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x51, 0x52, 0x53, 0x54, 0x56, 0x57, 0x58, 0x59, 0x5b, 0x5c, 0x5d,
+		0x5e, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e,
+		0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e,
+		0x7f, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+		0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+		0xa1, 0xa2, 0xa3, 0xa4, 0xa6, 0xa7, 0xa8, 0xa9, 0xab, 0xac, 0xad, 0xae, 0xb0, 0xb1, 0xb2, 0xb3,
+		0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc1, 0xc2, 0xc3, 0xc4,
+		0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4,
+		0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4,
+		0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf1, 0xf2, 0xf3, 0xf4, 0xf6,
+		0xf7, 0xf8, 0xf9, 0xfb, 0xfd, 0xfe,
+	}
+)
+
+func init() {
+	for i, m := range vteOctantMasks {
+		octantRunes[m] = rune(0x1CD00 + i)
+	}
+	legacy := map[uint8]rune{
+		0x00: ' ', 0x03: '\U0001fb82', 0x05: '▘', 0x0a: '▝', 0x0f: '▀',
+		0x14: '\U0001fbe6', 0x28: '\U0001fbe7', 0x3f: '\U0001fb85',
+		0x50: '▖', 0x55: '▌', 0x5a: '▞', 0x5f: '▛',
+		0xa0: '▗', 0xa5: '▚', 0xaa: '▐', 0xaf: '▜',
+		0xc0: '▂', 0xf0: '▄', 0xf5: '▙', 0xfa: '▟', 0xfc: '▆', 0xff: '█',
+	}
+	for m, ch := range legacy {
+		octantRunes[m] = ch
+	}
+}
+
+func colorDistSq(a, b rgb) float64 {
+	dr := a.r - b.r
+	dg := a.g - b.g
+	db := a.b - b.b
+	return 0.30*dr*dr + 0.59*dg*dg + 0.11*db*db
+}
+
+// quantizeSubcell computes optimal 2-color (bg/fg) representation and subpixel bitmask for a 2xH cell.
+func quantizeSubcell(pixels []rgb, fullMask int) (mask int, bg, fg rgb) {
+	n := len(pixels)
+	if n == 0 {
+		return 0, rgb{}, rgb{}
+	}
+	bestD := -1.0
+	c0, c1 := pixels[0], pixels[0]
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if d := colorDistSq(pixels[i], pixels[j]); d > bestD {
+				bestD = d
+				c0, c1 = pixels[i], pixels[j]
+			}
+		}
+	}
+	if bestD <= 140 {
+		var sr, sg, sb float64
+		for _, p := range pixels {
+			sr += p.r
+			sg += p.g
+			sb += p.b
+		}
+		avg := rgb{r: sr / float64(n), g: sg / float64(n), b: sb / float64(n)}
+		return 0, avg, avg
+	}
+	for iter := 0; iter < 3; iter++ {
+		var s0r, s0g, s0b, c0n float64
+		var s1r, s1g, s1b, c1n float64
+		for _, p := range pixels {
+			if colorDistSq(p, c1) < colorDistSq(p, c0) {
+				s1r += p.r
+				s1g += p.g
+				s1b += p.b
+				c1n++
+			} else {
+				s0r += p.r
+				s0g += p.g
+				s0b += p.b
+				c0n++
+			}
+		}
+		if c0n == 0 || c1n == 0 {
+			break
+		}
+		c0 = rgb{r: s0r / c0n, g: s0g / c0n, b: s0b / c0n}
+		c1 = rgb{r: s1r / c1n, g: s1g / c1n, b: s1b / c1n}
+	}
+	for i, p := range pixels {
+		if colorDistSq(p, c1) < colorDistSq(p, c0) {
+			mask |= 1 << i
+		}
+	}
+	if mask == fullMask {
+		return 0, c1, c1
+	}
+	return mask, c0, c1
+}
+
+// frameArtLines wraps fixed-width art lines cleanly inside a crisp vector-rounded border
+// accented with the cover's dominant color so corners stay razor-sharp without mosaic stair-steps.
+func frameArtLines(inner []string, innerW int, th Theme, bgColor lipgloss.Color, accent rgb) []string {
+	bg := parseHexColor(bgColor)
+	frameCol := blendGamma(parseHexColor(th.Border), accent, 0.34)
+	fr, fg, fb := clampByte(frameCol.r), clampByte(frameCol.g), clampByte(frameCol.b)
+	br, bgc, bb := clampByte(bg.r), clampByte(bg.g), clampByte(bg.b)
+	frameStyle := fmt.Sprintf("\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm", fr, fg, fb, br, bgc, bb)
+
+	out := make([]string, 0, len(inner)+2)
+	out = append(out, frameStyle+"╭"+strings.Repeat("─", innerW)+"╮\x1b[0m")
+	for _, row := range inner {
+		out = append(out, frameStyle+"│\x1b[0m"+row+frameStyle+"│\x1b[0m")
+	}
+	out = append(out, frameStyle+"╰"+strings.Repeat("─", innerW)+"╯\x1b[0m")
+	return out
+}
+
+// renderSmoothPaletteCover renders a zero-pixelation vector-rounded album sleeve card
+// tinted dynamically with the artwork's extracted dominant and vibrant colors.
 func renderSmoothPaletteCover(img image.Image, cols, rows int, th Theme, bgColor lipgloss.Color) []string {
 	if cols < 4 || rows < 2 {
 		return nil
 	}
-	pxW := cols
-	pxH := rows * 2
 	bg := parseHexColor(bgColor)
 	baseCol, midCol, glowCol := extractCoverPalette(img, th)
+	if cols < 6 || rows < 4 {
+		fill := blendGamma(bg, baseCol, 0.70)
+		fr, fg, fb := clampByte(fill.r), clampByte(fill.g), clampByte(fill.b)
+		row := fmt.Sprintf("\x1b[48;2;%d;%d;%dm%s\x1b[0m", fr, fg, fb, strings.Repeat(" ", cols))
+		out := make([]string, rows)
+		for i := range out {
+			out[i] = row
+		}
+		return out
+	}
 
-	halfW := float64(pxW) / 2.0
-	halfH := float64(pxH) / 2.0
+	innerW := cols - 2
+	innerH := rows - 2
+	inner := make([]string, innerH)
+	glyphRow := innerH / 2
+	accentRow := glyphRow + 1
+	if innerH <= 3 {
+		accentRow = -1
+	}
 
-	srcPixels := make([]rgb, pxW*pxH)
+	for r := 0; r < innerH; r++ {
+		t := 0.5
+		if innerH > 1 {
+			t = float64(r) / float64(innerH-1)
+		}
+		band := blendGamma(blendGamma(bg, baseCol, 0.65), blendGamma(bg, midCol, 0.72), t)
+		br, bgc, bb := clampByte(band.r), clampByte(band.g), clampByte(band.b)
+		if r == glyphRow {
+			icon := "◉"
+			gr, gg, gb := clampByte(glowCol.r), clampByte(glowCol.g), clampByte(glowCol.b)
+			leftPad := (innerW - 1) / 2
+			rightPad := innerW - 1 - leftPad
+			inner[r] = fmt.Sprintf("\x1b[48;2;%d;%d;%d;38;2;%d;%d;%dm%s%s%s\x1b[0m",
+				br, bgc, bb, gr, gg, gb, strings.Repeat(" ", leftPad), icon, strings.Repeat(" ", rightPad))
+			continue
+		}
+		if r == accentRow {
+			ruleW := min(innerW-2, max(4, innerW/2))
+			leftPad := (innerW - ruleW) / 2
+			rightPad := innerW - ruleW - leftPad
+			lineCol := blendGamma(band, glowCol, 0.65)
+			lr, lg, lb := clampByte(lineCol.r), clampByte(lineCol.g), clampByte(lineCol.b)
+			inner[r] = fmt.Sprintf("\x1b[48;2;%d;%d;%d;38;2;%d;%d;%dm%s%s%s\x1b[0m",
+				br, bgc, bb, lr, lg, lb, strings.Repeat(" ", leftPad), strings.Repeat("─", ruleW), strings.Repeat(" ", rightPad))
+			continue
+		}
+		inner[r] = fmt.Sprintf("\x1b[48;2;%d;%d;%dm%s\x1b[0m", br, bgc, bb, strings.Repeat(" ", innerW))
+	}
+	return frameArtLines(inner, innerW, th, bgColor, glowCol)
+}
+
+// renderOctantCard renders real album art at 4x subpixel density (2x4 Octants or 2x2 Quadrants)
+// inside a crisp vector-rounded border frame with zero jagged corner pixels.
+func renderOctantCard(img image.Image, cols, rows int, th Theme, bgColor lipgloss.Color) []string {
+	if cols < 6 || rows < 4 || img == nil {
+		return renderSmoothPaletteCover(img, cols, rows, th, bgColor)
+	}
+	crop := squareCropBounds(img)
+	if crop.Dx() <= 0 || crop.Dy() <= 0 {
+		return renderSmoothPaletteCover(nil, cols, rows, th, bgColor)
+	}
+
+	_, _, glowCol := extractCoverPalette(img, th)
+	innerCols := cols - 2
+	innerRows := rows - 2
+	useOctant := supportsOctants()
+	subW, subH := 2, 2
+	fullMask := 0x0f
+	if useOctant {
+		subH = 4
+		fullMask = 0xff
+	}
+
+	pxW := innerCols * subW
+	pxH := innerRows * subH
+	pixels := make([]rgb, pxW*pxH)
 	for py := 0; py < pxH; py++ {
 		for px := 0; px < pxW; px++ {
-			nx := (float64(px) + 0.5 - halfW) / halfW
-			ny := (float64(py) + 0.5 - halfH) / halfH
-			dist := math.Hypot(nx, ny)
-			// Smooth diagonal album sheen
-			tGrad := 0.5 + 0.5*(nx*0.55+ny*0.45)
-			c := blendGamma(baseCol, midCol, tGrad)
-			// Concentric vinyl grooves & accent ring
-			if dist < 0.78 && dist > 0.42 {
-				groove := 0.5 + 0.5*math.Sin((dist-0.42)*36.0)
-				c = blendGamma(c, glowCol, 0.14*groove)
-			}
-			if dist < 0.42 && dist > 0.26 {
-				ring := 1.0 - math.Abs(dist-0.34)/0.08
-				c = blendGamma(c, glowCol, 0.78*ring)
-			} else if dist <= 0.14 {
-				c = blendGamma(bg, glowCol, 0.25)
-			}
-			srcPixels[py*pxW+px] = c
+			pixels[py*pxW+px] = sampleSmoothDownscale(img, crop, px, py, pxW, pxH)
 		}
 	}
-	pixels, alphas := applyRoundedMask(srcPixels, pxW, pxH, th, bg)
-	return encodePixelLines(pixels, alphas, cols, rows, bg)
+
+	cellBuf := make([]rgb, subW*subH)
+	inner := make([]string, 0, innerRows)
+	for ry := 0; ry < innerRows; ry++ {
+		var sb strings.Builder
+		for cx := 0; cx < innerCols; cx++ {
+			idx := 0
+			for sy := 0; sy < subH; sy++ {
+				for sx := 0; sx < subW; sx++ {
+					cellBuf[idx] = pixels[(ry*subH+sy)*pxW+(cx*subW+sx)]
+					idx++
+				}
+			}
+			mask, bgc, fgc := quantizeSubcell(cellBuf, fullMask)
+			var ch rune
+			if useOctant {
+				ch = octantRunes[mask]
+				if ch == 0 {
+					// Four single-corner 1/8 patterns (0x01, 0x02, 0x40, 0x80) invert cleanly
+					// to 0xfe, 0xfd, 0xbf, 0x7f (all natively drawn by VTE/Unicode 16).
+					inv := mask ^ 0xff
+					if octantRunes[inv] != 0 {
+						ch = octantRunes[inv]
+						bgc, fgc = fgc, bgc
+					} else {
+						ch = ' '
+					}
+				}
+			} else {
+				ch = quadrantRunes[mask&0x0f]
+			}
+			br, bgG, bb := clampByte(bgc.r), clampByte(bgc.g), clampByte(bgc.b)
+			if ch == ' ' {
+				fmt.Fprintf(&sb, "\x1b[48;2;%d;%d;%dm ", br, bgG, bb)
+			} else {
+				fr, fgG, fb := clampByte(fgc.r), clampByte(fgc.g), clampByte(fgc.b)
+				fmt.Fprintf(&sb, "\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm%c", fr, fgG, fb, br, bgG, bb, ch)
+			}
+		}
+		sb.WriteString("\x1b[0m")
+		inner = append(inner, sb.String())
+	}
+	return frameArtLines(inner, innerCols, th, bgColor, glowCol)
 }
 
 // renderRoundedArt renders smooth rounded-corner TrueColor half-block pixel art.
@@ -674,6 +910,8 @@ func (s *artStore) Render(trackID string, mode ArtMode, cols, rows int, th Theme
 	if effective == ArtAuto {
 		if supportsKittyGraphics() && s != nil && s.Image(trackID) != nil {
 			effective = ArtMode("kitty")
+		} else if s != nil && s.Image(trackID) != nil {
+			effective = ArtMode("octant")
 		} else {
 			effective = ArtSmooth
 		}
@@ -692,6 +930,8 @@ func (s *artStore) Render(trackID string, mode ArtMode, cols, rows int, th Theme
 		switch effective {
 		case ArtMode("kitty"):
 			lines = renderKittyArtPNG(img, cols, rows, th, bg)
+		case ArtMode("octant"):
+			lines = renderOctantCard(img, cols, rows, th, bg)
 		case ArtBlocks:
 			lines = renderRoundedArt(img, cols, rows, th, bg)
 		default:
