@@ -147,7 +147,7 @@ type Model struct {
 	queueCursor int
 	queueScroll int
 
-	showArt      bool
+	artMode      ArtMode
 	art          *artStore
 	autoplay     bool
 	shuffle      bool
@@ -222,9 +222,9 @@ func NewModel(client *catalog.Client, ply player.Player, opts Options) Model {
 		quality = "standard"
 	}
 
-	showArt := true
-	if saved.ShowArt != nil {
-		showArt = *saved.ShowArt
+	artMode := ParseArtMode(saved.ArtMode)
+	if saved.ArtMode == "" && saved.ShowArt != nil && !*saved.ShowArt {
+		artMode = ArtOff
 	}
 
 	m := Model{
@@ -235,7 +235,7 @@ func NewModel(client *catalog.Client, ply player.Player, opts Options) Model {
 		lib:          lib,
 		styles:       styles,
 		themeIdx:     themeIdx,
-		showArt:      showArt,
+		artMode:      artMode,
 		art:          newArtStore(),
 		tab:          opts.InitialTab,
 		initialTab:   opts.InitialTab,
@@ -547,7 +547,7 @@ func (m *Model) startCurrentPlayback() tea.Cmd {
 	m.syncMPRIS()
 
 	cmds := []tea.Cmd{m.cmdResolveAndPlay(m.queue.Token, cur)}
-	if m.showArt {
+	if m.artMode != ArtOff {
 		cmds = append(cmds, m.cmdFetchArt(m.queue.Token, cur))
 	}
 	if cur.VideoID != "" {
@@ -1556,10 +1556,11 @@ func (m *Model) persistSettings() {
 	if m.themeIdx < 0 || m.themeIdx >= len(Themes) {
 		return
 	}
-	showArt := m.showArt
+	showArt := m.artMode != ArtOff
 	_ = saveUserSettings(userSettings{
 		ThemeID: Themes[m.themeIdx].ID,
 		Quality: m.quality,
+		ArtMode: string(m.artMode),
 		ShowArt: &showArt,
 	})
 }
@@ -1733,15 +1734,13 @@ func (m *Model) activateSettingsRow(idx int) tea.Cmd {
 	}
 	switch idx {
 	case 0:
-		m.showArt = !m.showArt
+		m.artMode = m.artMode.Next()
 		m.persistSettings()
-		if m.showArt {
-			m.setToast("Album Art: On", false)
+		m.setToast("Album Art: "+m.artMode.Label(), false)
+		if m.artMode != ArtOff {
 			if cur, ok := m.queue.Current(); ok {
 				return m.cmdFetchArt(m.queue.Token, cur)
 			}
-		} else {
-			m.setToast("Album Art: Off", false)
 		}
 	case 1:
 		m.playerOnly = !m.playerOnly
@@ -1853,7 +1852,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 	availHero := barRelY - len(lines)
 
 	// Hero Artwork + Track Metadata block (spacious, centered vertically without waveform clutter)
-	if m.showArt && availHero >= 8 && innerW >= 42 {
+	if m.artMode != ArtOff && availHero >= 8 && innerW >= 42 {
 		maxRowsByH := min(12, availHero-2)
 		maxRowsByW := max(5, (innerW-24)/2)
 		artRows := min(maxRowsByH, maxRowsByW)
@@ -1865,7 +1864,7 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 		if !ok {
 			trackID = "__idle__"
 		}
-		artLines := m.art.Render(trackID, artCols, artRows, th, th.Bg)
+		artLines := m.art.Render(trackID, m.artMode, artCols, artRows, th, th.Bg)
 
 		padAbove := max(1, (availHero-artRows)/2)
 		for p := 0; p < padAbove; p++ {
@@ -2491,11 +2490,7 @@ func (m Model) renderSettingsView() string {
 			switch i {
 			case 0:
 				label = "Album Art"
-				if m.showArt {
-					val = "On"
-				} else {
-					val = "Off"
-				}
+				val = m.artMode.Label()
 			case 1:
 				label = "View Mode"
 				if m.playerOnly {
@@ -2672,6 +2667,15 @@ func (m Model) renderSubBar() string {
 	return s
 }
 
+func containsRTL(s string) bool {
+	for _, r := range s {
+		if (r >= 0x0590 && r <= 0x08FF) || (r >= 0xFB1D && r <= 0xFDFF) || (r >= 0xFE70 && r <= 0xFEFF) {
+			return true
+		}
+	}
+	return false
+}
+
 func renderRoundedBox(content []string, outerW, outerH, startCol1Based int, borderColor, fillBg lipgloss.Color) []string {
 	if outerW < 6 {
 		outerW = 6
@@ -2682,12 +2686,20 @@ func renderRoundedBox(content []string, outerW, outerH, startCol1Based int, bord
 	innerW := outerW - 4
 	innerH := outerH - 2
 
+	effFill := fillBg
+	if effFill == "" {
+		effFill = Themes[0].Bg
+	}
+
 	bStyle := lipgloss.NewStyle().Foreground(borderColor)
 	padStyle := lipgloss.NewStyle()
 	if fillBg != "" {
 		bStyle = bStyle.Background(fillBg)
 		padStyle = padStyle.Background(fillBg)
 	}
+	// Spacing U+02D1 has BidiClass=L and blends invisibly into effFill so VTE FriBidi
+	// keeps LTR paragraph direction and isolates RTL Urdu/Arabic lyrics inside the panel.
+	rtlGuard := lipgloss.NewStyle().Foreground(effFill).Background(effFill).Render("ˑ")
 
 	top := bStyle.Render("╭" + strings.Repeat("─", outerW-2) + "╮")
 	bot := bStyle.Render("╰" + strings.Repeat("─", outerW-2) + "╯")
@@ -2706,9 +2718,14 @@ func renderRoundedBox(content []string, outerW, outerH, startCol1Based int, bord
 		raw = truncate(raw, innerW)
 		visW := ansi.StringWidth(raw)
 		rem := max(0, innerW-visW)
-		padR := padStyle.Render(strings.Repeat(" ", rem+1))
+		leftPad := padL
+		rightPad := padStyle.Render(strings.Repeat(" ", rem+1))
+		if containsRTL(raw) {
+			leftPad = rtlGuard
+			rightPad = padStyle.Render(strings.Repeat(" ", rem)) + rtlGuard
+		}
 		// Reset SGR and jump cursor to exact column so HarfBuzz/Indic glyphs never shift │.
-		line := leftB + padL + raw + padR + "\x1b[0m" + fmt.Sprintf("\x1b[%dG", closeCol) + rightB
+		line := leftB + leftPad + raw + rightPad + "\x1b[0m" + fmt.Sprintf("\x1b[%dG", closeCol) + rightB
 		rows = append(rows, line)
 	}
 	rows = append(rows, bot)
@@ -2924,7 +2941,7 @@ func (m Model) renderHeader() string {
 }
 
 func (m Model) lyricsArtSize(w, h int) (cols, rows int, show, showcase bool) {
-	if !m.showArt || h < 13 || w < 38 {
+	if m.artMode == ArtOff || h < 13 || w < 38 {
 		return 0, 0, false, false
 	}
 	if _, hasCur := m.queue.Current(); !hasCur {
@@ -3031,7 +3048,7 @@ func (m *Model) renderLyricsPane(w, h int) string {
 	var lines []string
 
 	if showArt && !showcase {
-		artLines := m.art.Render(cur.ID, artCols, artRows, th, th.Bg)
+		artLines := m.art.Render(cur.ID, m.artMode, artCols, artRows, th, th.Bg)
 		infoW := max(12, w-artCols-2)
 		topLine := lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Bold(true).Render(truncate(kickerText, max(6, infoW-ansi.StringWidth(badge)-1)))
 		if badge != "" && infoW > ansi.StringWidth(topLine)+ansi.StringWidth(badge)+1 {
@@ -3042,7 +3059,7 @@ func (m *Model) renderLyricsPane(w, h int) string {
 		if cur.Artist != "" {
 			meta = append(meta, m.styles.Muted.Render(truncate(cur.Artist, infoW)))
 		}
-		if cur.Album != "" {
+		if cur.Album != "" && !strings.EqualFold(strings.TrimSpace(cur.Album), strings.TrimSpace(cur.Title)) {
 			meta = append(meta, m.styles.Muted.Render(truncate(cur.Album, infoW)))
 		}
 		statusBits := []string{}
@@ -3111,7 +3128,7 @@ func (m *Model) renderLyricsPane(w, h int) string {
 		}
 	} else {
 		if showArt && showcase {
-			artLines := m.art.Render(cur.ID, artCols, artRows, th, th.Bg)
+			artLines := m.art.Render(cur.ID, m.artMode, artCols, artRows, th, th.Bg)
 			padLeft := bgSpan(strings.Repeat(" ", max(0, (w-artCols)/2)), th.Bg)
 			lines = append(lines, "")
 			for _, al := range artLines {
@@ -3330,6 +3347,9 @@ func (m *Model) renderMainPane(w, h int) string {
 			}
 			leftSeg := hiTitle + hiMeta + hiLiked
 			if dur != "" {
+				if containsRTL(label) {
+					leftSeg += lipgloss.NewStyle().Foreground(th.HighlightBg).Background(th.HighlightBg).Render("ˑ")
+				}
 				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
 				leftSeg += lipgloss.NewStyle().Background(th.HighlightBg).Render(strings.Repeat(" ", gap)) +
 					lipgloss.NewStyle().Foreground(th.Muted).Background(th.HighlightBg).Render(dur)
@@ -3341,6 +3361,9 @@ func (m *Model) renderMainPane(w, h int) string {
 				leftSeg += m.styles.Liked.Render(liked)
 			}
 			if dur != "" {
+				if containsRTL(clipped) {
+					leftSeg += lipgloss.NewStyle().Foreground(th.Bg).Background(th.Bg).Render("ˑ")
+				}
 				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
 				leftSeg += bgSpan(strings.Repeat(" ", gap), th.Bg) + m.styles.Muted.Render(dur)
 			}
@@ -3356,6 +3379,9 @@ func (m *Model) renderMainPane(w, h int) string {
 				leftSeg += m.styles.Liked.Render(liked)
 			}
 			if dur != "" {
+				if containsRTL(label) {
+					leftSeg += lipgloss.NewStyle().Foreground(th.Bg).Background(th.Bg).Render("ˑ")
+				}
 				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
 				leftSeg += bgSpan(strings.Repeat(" ", gap), th.Bg) + m.styles.Muted.Render(dur)
 			}
@@ -3374,7 +3400,7 @@ func (m *Model) renderMainPane(w, h int) string {
 }
 
 func (m Model) queueArtSize(w, h int) (cols, rows int, show bool) {
-	if !m.showArt || m.tab == TabLyrics || h < 20 || w < 32 {
+	if m.artMode == ArtOff || m.tab == TabLyrics || h < 20 || w < 32 {
 		return 0, 0, false
 	}
 	if _, hasCur := m.queue.Current(); !hasCur {
@@ -3426,7 +3452,7 @@ func (m *Model) renderQueuePane(w, h int) string {
 
 	var lines []string
 	if showArt && hasCur {
-		artLines := m.art.Render(cur.ID, artCols, artRows, th, th.Bg)
+		artLines := m.art.Render(cur.ID, m.artMode, artCols, artRows, th, th.Bg)
 		infoW := max(8, w-artCols-2)
 		meta := []string{
 			lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Bold(true).Render(truncate("NOW PLAYING", infoW)),
@@ -3437,7 +3463,7 @@ func (m *Model) renderQueuePane(w, h int) string {
 		if cur.Seconds > 0 {
 			durStr = catalog.FormatDuration(cur.Seconds)
 		}
-		if cur.Album != "" {
+		if cur.Album != "" && !strings.EqualFold(strings.TrimSpace(cur.Album), strings.TrimSpace(cur.Title)) {
 			meta = append(meta, m.styles.Muted.Render(truncate(cur.Album, infoW)))
 		} else if durStr != "" {
 			meta = append(meta, m.styles.Muted.Render(durStr))

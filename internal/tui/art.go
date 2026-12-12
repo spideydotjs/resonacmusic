@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"image"
 	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"io"
 	"math"
 	"net/http"
@@ -27,6 +28,66 @@ import (
 	"resonac/internal/catalog"
 	"resonac/internal/mpris"
 )
+
+type ArtMode string
+
+const (
+	ArtAuto   ArtMode = "auto"
+	ArtSmooth ArtMode = "smooth"
+	ArtBlocks ArtMode = "blocks"
+	ArtOff    ArtMode = "off"
+)
+
+func ParseArtMode(s string) ArtMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "smooth":
+		return ArtSmooth
+	case "blocks":
+		return ArtBlocks
+	case "off":
+		return ArtOff
+	default:
+		return ArtAuto
+	}
+}
+
+func (m ArtMode) Next() ArtMode {
+	switch m {
+	case ArtAuto:
+		return ArtSmooth
+	case ArtSmooth:
+		return ArtBlocks
+	case ArtBlocks:
+		return ArtOff
+	default:
+		return ArtAuto
+	}
+}
+
+func (m ArtMode) Label() string {
+	switch m {
+	case ArtSmooth:
+		return "Smooth Cover"
+	case ArtBlocks:
+		return "Pixel Blocks"
+	case ArtOff:
+		return "Off"
+	default:
+		return "Auto"
+	}
+}
+
+func supportsKittyGraphics() bool {
+	if os.Getenv("RESONA_KITTY_ART") == "0" {
+		return false
+	}
+	if os.Getenv("KITTY_WINDOW_ID") != "" || os.Getenv("GHOSTTY_RESOURCES_DIR") != "" || os.Getenv("WEZTERM_EXECUTABLE") != "" {
+		return true
+	}
+	term := strings.ToLower(os.Getenv("TERM"))
+	prog := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+	return strings.Contains(term, "kitty") || prog == "ghostty" || prog == "wezterm"
+}
 
 type rgb struct {
 	r, g, b float64
@@ -149,7 +210,6 @@ func sampleSmoothDownscale(img image.Image, crop image.Rectangle, px, py, outW, 
 	for iy := 0; iy < sub; iy++ {
 		fy := (float64(iy) + 0.5) / float64(sub)
 		sy := sy0 + fy*cellH
-		// Clamp inside crop bounds
 		iy0 := int(math.Floor(sy))
 		if iy0 < crop.Min.Y {
 			iy0 = crop.Min.Y
@@ -214,77 +274,70 @@ func sampleSmoothDownscale(img image.Image, crop image.Rectangle, px, py, outW, 
 	return rgb{r: sr / wSum, g: sg / wSum, b: sb / wSum}
 }
 
-// renderRoundedArt renders smooth rounded-corner TrueColor half-block artwork at exact width cols and height rows.
-// When img is nil, it renders a smooth procedural disc cover matching the active theme.
-func renderRoundedArt(img image.Image, cols, rows int, th Theme, bgColor lipgloss.Color) []string {
-	if cols < 4 || rows < 2 {
-		return nil
+// extractCoverPalette extracts smooth dark base, rich midtone, and vibrant highlight colors from album artwork.
+func extractCoverPalette(img image.Image, th Theme) (baseCol, midCol, glowCol rgb) {
+	baseCol = parseHexColor(th.Surface)
+	midCol = parseHexColor(th.HighlightBg)
+	glowCol = parseHexColor(th.Accent)
+	if img == nil {
+		return
 	}
-	pxW := cols
-	pxH := rows * 2
+	crop := squareCropBounds(img)
+	if crop.Dx() <= 0 || crop.Dy() <= 0 {
+		return
+	}
 
-	bg := parseHexColor(bgColor)
-	surf := parseHexColor(th.Surface)
-	hi := parseHexColor(th.HighlightBg)
-	accent := parseHexColor(th.Accent)
-	borderCol := parseHexColor(th.Border)
+	const grid = 12
+	var samples []rgb
+	var bestSat float64 = -1
+	var bestVibrant rgb
+	var sumR, sumG, sumB float64
+	var minLum float64 = 999
+	var darkest rgb
 
-	halfW := float64(pxW) / 2.0
-	halfH := float64(pxH) / 2.0
-	radius := math.Min(float64(min(pxW, pxH))*0.22, 4.2)
-
-	var crop image.Rectangle
-	if img != nil {
-		crop = squareCropBounds(img)
-		if crop.Dx() <= 0 || crop.Dy() <= 0 {
-			img = nil
+	for gy := 0; gy < grid; gy++ {
+		for gx := 0; gx < grid; gx++ {
+			c := sampleSmoothDownscale(img, crop, gx, gy, grid, grid)
+			samples = append(samples, c)
+			sumR += c.r
+			sumG += c.g
+			sumB += c.b
+			maxC := math.Max(c.r, math.Max(c.g, c.b))
+			minC := math.Min(c.r, math.Min(c.g, c.b))
+			lum := 0.299*c.r + 0.587*c.g + 0.114*c.b
+			sat := (maxC - minC) * (0.4 + 0.6*(lum/255.0))
+			if sat > bestSat {
+				bestSat = sat
+				bestVibrant = c
+			}
+			if lum < minLum && lum > 14 {
+				minLum = lum
+				darkest = c
+			}
 		}
 	}
-
-	pixels := make([]rgb, pxW*pxH)
-	alphas := make([]float64, pxW*pxH)
-	for py := 0; py < pxH; py++ {
-		for px := 0; px < pxW; px++ {
-			var src rgb
-			if img != nil {
-				src = sampleSmoothDownscale(img, crop, px, py, pxW, pxH)
-			} else {
-				// Smooth procedural vinyl/disc gradient matching the theme
-				nx := (float64(px)+0.5-halfW)/halfW
-				ny := (float64(py)+0.5-halfH)/halfH
-				dist := math.Hypot(nx, ny)
-				grad := 0.5 + 0.5*(nx*0.6+ny*0.4)
-				src = blendGamma(surf, hi, grad)
-				if dist < 0.46 && dist > 0.28 {
-					ring := 1.0 - math.Abs(dist-0.37)/0.09
-					src = blendGamma(accent, src, 0.72*ring)
-				} else if dist <= 0.16 {
-					src = blendGamma(bg, accent, 0.85)
-				}
-			}
-
-			// Crisp sub-pixel signed-distance-field anti-aliasing for smooth rounded corners.
-			cx := float64(px) + 0.5 - halfW
-			cy := float64(py) + 0.5 - halfH
-			d := sdRoundedBox(cx, cy, halfW-0.15, halfH-0.15, radius)
-			alpha := (0.55 - d) / 1.10
-			if alpha < 0 {
-				alpha = 0
-			} else if alpha > 1 {
-				alpha = 1
-			}
-			// Smoothstep makes rounded edges clean without jagged corners
-			alpha = alpha * alpha * (3 - 2*alpha)
-			if alpha > 0.04 && d > -0.95 {
-				rim := math.Max(0, 1.0-math.Abs(d+0.30)/0.65)
-				src = blendGamma(borderCol, src, 0.28*rim)
-			}
-			alphas[py*pxW+px] = alpha
-			pixels[py*pxW+px] = blendGamma(src, bg, alpha)
-		}
+	if len(samples) == 0 {
+		return
 	}
+	n := float64(len(samples))
+	avg := rgb{r: sumR / n, g: sumG / n, b: sumB / n}
+	if minLum < 999 {
+		baseCol = blendGamma(darkest, avg, 0.55)
+	} else {
+		baseCol = blendGamma(parseHexColor(th.Bg), avg, 0.45)
+	}
+	midCol = avg
+	if bestSat > 18 {
+		glowCol = bestVibrant
+	} else {
+		glowCol = blendGamma(avg, glowCol, 0.50)
+	}
+	return
+}
 
+func encodePixelLines(pixels []rgb, alphas []float64, cols, rows int, bg rgb) []string {
 	bgR, bgG, bgB := clampByte(bg.r), clampByte(bg.g), clampByte(bg.b)
+	pxW := cols
 	out := make([]string, 0, rows)
 	for ry := 0; ry < rows; ry++ {
 		var sb strings.Builder
@@ -294,7 +347,6 @@ func renderRoundedArt(img image.Image, cols, rows int, th Theme, bgColor lipglos
 			topA := alphas[tIdx]
 			botA := alphas[bIdx]
 			if topA <= 0.02 && botA <= 0.02 {
-				// Pure background outer corner: avoid emitting ▀ so terminals show zero glyph seams
 				fmt.Fprintf(&sb, "\x1b[48;2;%d;%d;%dm ", bgR, bgG, bgB)
 				continue
 			}
@@ -303,7 +355,6 @@ func renderRoundedArt(img image.Image, cols, rows int, th Theme, bgColor lipglos
 			tr, tg, tb := clampByte(top.r), clampByte(top.g), clampByte(top.b)
 			br, bgc, bb := clampByte(bot.r), clampByte(bot.g), clampByte(bot.b)
 			if math.Abs(float64(int(tr)-int(br)))+math.Abs(float64(int(tg)-int(bgc)))+math.Abs(float64(int(tb)-int(bb))) <= 9 {
-				// Solid matching top/bottom pixel: space with background eliminates horizontal VTE half-block seams
 				ar := uint8((int(tr) + int(br)) / 2)
 				ag := uint8((int(tg) + int(bgc)) / 2)
 				ab := uint8((int(tb) + int(bb)) / 2)
@@ -315,6 +366,175 @@ func renderRoundedArt(img image.Image, cols, rows int, th Theme, bgColor lipglos
 		sb.WriteString("\x1b[0m")
 		out = append(out, sb.String())
 	}
+	return out
+}
+
+func applyRoundedMask(srcPixels []rgb, pxW, pxH int, th Theme, bg rgb) ([]rgb, []float64) {
+	halfW := float64(pxW) / 2.0
+	halfH := float64(pxH) / 2.0
+	radius := math.Min(float64(min(pxW, pxH))*0.23, 5.2)
+	borderCol := parseHexColor(th.Border)
+
+	pixels := make([]rgb, pxW*pxH)
+	alphas := make([]float64, pxW*pxH)
+	for py := 0; py < pxH; py++ {
+		for px := 0; px < pxW; px++ {
+			src := srcPixels[py*pxW+px]
+			cx := float64(px) + 0.5 - halfW
+			cy := float64(py) + 0.5 - halfH
+			d := sdRoundedBox(cx, cy, halfW-0.15, halfH-0.15, radius)
+			alpha := (0.55 - d) / 1.10
+			if alpha < 0 {
+				alpha = 0
+			} else if alpha > 1 {
+				alpha = 1
+			}
+			alpha = alpha * alpha * (3 - 2*alpha)
+			if alpha > 0.04 && d > -0.95 {
+				rim := math.Max(0, 1.0-math.Abs(d+0.30)/0.65)
+				src = blendGamma(borderCol, src, 0.28*rim)
+			}
+			alphas[py*pxW+px] = alpha
+			pixels[py*pxW+px] = blendGamma(src, bg, alpha)
+		}
+	}
+	return pixels, alphas
+}
+
+// renderSmoothPaletteCover renders a silky-smooth, zero-mosaic rounded vinyl/sleeve card
+// tinted with the real album artwork's extracted dominant and vibrant colors.
+func renderSmoothPaletteCover(img image.Image, cols, rows int, th Theme, bgColor lipgloss.Color) []string {
+	if cols < 4 || rows < 2 {
+		return nil
+	}
+	pxW := cols
+	pxH := rows * 2
+	bg := parseHexColor(bgColor)
+	baseCol, midCol, glowCol := extractCoverPalette(img, th)
+
+	halfW := float64(pxW) / 2.0
+	halfH := float64(pxH) / 2.0
+
+	srcPixels := make([]rgb, pxW*pxH)
+	for py := 0; py < pxH; py++ {
+		for px := 0; px < pxW; px++ {
+			nx := (float64(px) + 0.5 - halfW) / halfW
+			ny := (float64(py) + 0.5 - halfH) / halfH
+			dist := math.Hypot(nx, ny)
+			// Smooth diagonal album sheen
+			tGrad := 0.5 + 0.5*(nx*0.55+ny*0.45)
+			c := blendGamma(baseCol, midCol, tGrad)
+			// Concentric vinyl grooves & accent ring
+			if dist < 0.78 && dist > 0.42 {
+				groove := 0.5 + 0.5*math.Sin((dist-0.42)*36.0)
+				c = blendGamma(c, glowCol, 0.14*groove)
+			}
+			if dist < 0.42 && dist > 0.26 {
+				ring := 1.0 - math.Abs(dist-0.34)/0.08
+				c = blendGamma(c, glowCol, 0.78*ring)
+			} else if dist <= 0.14 {
+				c = blendGamma(bg, glowCol, 0.25)
+			}
+			srcPixels[py*pxW+px] = c
+		}
+	}
+	pixels, alphas := applyRoundedMask(srcPixels, pxW, pxH, th, bg)
+	return encodePixelLines(pixels, alphas, cols, rows, bg)
+}
+
+// renderRoundedArt renders smooth rounded-corner TrueColor half-block pixel art.
+func renderRoundedArt(img image.Image, cols, rows int, th Theme, bgColor lipgloss.Color) []string {
+	if cols < 4 || rows < 2 {
+		return nil
+	}
+	if img == nil {
+		return renderSmoothPaletteCover(nil, cols, rows, th, bgColor)
+	}
+	pxW := cols
+	pxH := rows * 2
+	bg := parseHexColor(bgColor)
+	crop := squareCropBounds(img)
+	if crop.Dx() <= 0 || crop.Dy() <= 0 {
+		return renderSmoothPaletteCover(nil, cols, rows, th, bgColor)
+	}
+
+	srcPixels := make([]rgb, pxW*pxH)
+	for py := 0; py < pxH; py++ {
+		for px := 0; px < pxW; px++ {
+			srcPixels[py*pxW+px] = sampleSmoothDownscale(img, crop, px, py, pxW, pxH)
+		}
+	}
+	pixels, alphas := applyRoundedMask(srcPixels, pxW, pxH, th, bg)
+	return encodePixelLines(pixels, alphas, cols, rows, bg)
+}
+
+// renderKittyArtPNG renders crisp HD rounded-corner album art via Kitty Graphics Protocol (C=1 overlay).
+func renderKittyArtPNG(img image.Image, cols, rows int, th Theme, bgColor lipgloss.Color) []string {
+	if img == nil || cols < 4 || rows < 2 {
+		return renderSmoothPaletteCover(img, cols, rows, th, bgColor)
+	}
+	pxW := min(320, max(128, cols*14))
+	pxH := pxW
+	crop := squareCropBounds(img)
+	if crop.Dx() <= 0 || crop.Dy() <= 0 {
+		return renderSmoothPaletteCover(nil, cols, rows, th, bgColor)
+	}
+
+	rgba := image.NewRGBA(image.Rect(0, 0, pxW, pxH))
+	half := float64(pxW) / 2.0
+	radius := float64(pxW) * 0.16
+	borderCol := parseHexColor(th.Border)
+
+	for py := 0; py < pxH; py++ {
+		for px := 0; px < pxW; px++ {
+			src := sampleSmoothDownscale(img, crop, px, py, pxW, pxH)
+			cx := float64(px) + 0.5 - half
+			cy := float64(py) + 0.5 - half
+			d := sdRoundedBox(cx, cy, half-0.5, half-0.5, radius)
+			alpha := math.Max(0, math.Min(1, 0.55-d))
+			if alpha > 0.02 && d > -2.0 {
+				rim := math.Max(0, 1.0-math.Abs(d+0.8)/1.4)
+				src = blendGamma(borderCol, src, 0.25*rim)
+			}
+			a := clampByte(alpha * 255.0)
+			rgba.SetRGBA(px, py, color.RGBA{
+				R: uint8(float64(clampByte(src.r)) * float64(a) / 255.0),
+				G: uint8(float64(clampByte(src.g)) * float64(a) / 255.0),
+				B: uint8(float64(clampByte(src.b)) * float64(a) / 255.0),
+				A: a,
+			})
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, rgba); err != nil {
+		return renderSmoothPaletteCover(img, cols, rows, th, bgColor)
+	}
+	b64 := base64.StdEncoding.EncodeToString(buf.Bytes())
+
+	// Build blank canvas rows so layout & borders remain exact width cols and height rows
+	bgCell := lipgloss.NewStyle().Background(bgColor).Render(strings.Repeat(" ", cols))
+	out := make([]string, rows)
+	for i := range out {
+		out[i] = bgCell
+	}
+	// Transmit & display inline at current cursor without advancing cursor (C=1, q=2)
+	var esc strings.Builder
+	const chunk = 4096
+	for off := 0; off < len(b64); off += chunk {
+		end := off + chunk
+		more := 1
+		if end >= len(b64) {
+			end = len(b64)
+			more = 0
+		}
+		if off == 0 {
+			fmt.Fprintf(&esc, "\x1b_Ga=T,f=100,c=%d,r=%d,C=1,q=2,m=%d;%s\x1b\\", cols, rows, more, b64[off:end])
+		} else {
+			fmt.Fprintf(&esc, "\x1b_Gm=%d;%s\x1b\\", more, b64[off:end])
+		}
+	}
+	out[0] = esc.String() + out[0]
 	return out
 }
 
@@ -400,6 +620,7 @@ func artCacheDirTUI() string {
 
 type artRenderKey struct {
 	trackID string
+	mode    ArtMode
 	cols    int
 	rows    int
 	themeID string
@@ -445,8 +666,19 @@ func (s *artStore) Image(trackID string) image.Image {
 	return s.imgs[trackID]
 }
 
-func (s *artStore) Render(trackID string, cols, rows int, th Theme, bg lipgloss.Color) []string {
-	key := artRenderKey{trackID: trackID, cols: cols, rows: rows, themeID: th.ID, bg: bg}
+func (s *artStore) Render(trackID string, mode ArtMode, cols, rows int, th Theme, bg lipgloss.Color) []string {
+	if mode == ArtOff {
+		return nil
+	}
+	effective := mode
+	if effective == ArtAuto {
+		if supportsKittyGraphics() && s != nil && s.Image(trackID) != nil {
+			effective = ArtMode("kitty")
+		} else {
+			effective = ArtSmooth
+		}
+	}
+	key := artRenderKey{trackID: trackID, mode: effective, cols: cols, rows: rows, themeID: th.ID, bg: bg}
 	if s != nil {
 		s.mu.RLock()
 		if cached, ok := s.rendered[key]; ok {
@@ -456,7 +688,15 @@ func (s *artStore) Render(trackID string, cols, rows int, th Theme, bg lipgloss.
 		img := s.imgs[trackID]
 		s.mu.RUnlock()
 
-		lines := renderRoundedArt(img, cols, rows, th, bg)
+		var lines []string
+		switch effective {
+		case ArtMode("kitty"):
+			lines = renderKittyArtPNG(img, cols, rows, th, bg)
+		case ArtBlocks:
+			lines = renderRoundedArt(img, cols, rows, th, bg)
+		default:
+			lines = renderSmoothPaletteCover(img, cols, rows, th, bg)
+		}
 		s.mu.Lock()
 		if len(s.rendered) > 48 {
 			s.rendered = make(map[artRenderKey][]string)
@@ -465,8 +705,5 @@ func (s *artStore) Render(trackID string, cols, rows int, th Theme, bg lipgloss.
 		s.mu.Unlock()
 		return lines
 	}
-	return renderRoundedArt(nil, cols, rows, th, bg)
+	return renderSmoothPaletteCover(nil, cols, rows, th, bg)
 }
-
-// Placeholder helper for unused color.Color import check
-var _ = color.RGBA{}

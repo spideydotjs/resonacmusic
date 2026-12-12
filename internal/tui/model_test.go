@@ -510,20 +510,62 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 		}
 	}
 
-	// Open Settings, click General tab directly, toggle Album Art Off, verify persistence across NewModel
+	// Open Settings, click General tab directly, cycle Album Art mode (Auto -> Smooth -> Blocks -> Off), verify persistence across NewModel
 	m.openSettings()
 	boxX0, boxY0, _, _, _, _, _ := m.settingsMetrics()
 	m, _ = clickAt(m, boxX0+15, boxY0+2) // "2 General" tab
 	if m.settingsTab != 1 {
 		t.Fatalf("expected clicking 2 General tab in settings to switch to tab 1, got %d", m.settingsTab)
 	}
-	m, _ = clickAt(m, boxX0+6, boxY0+4) // Row 0 in General tab: Album Art
-	if m.showArt {
-		t.Fatalf("expected clicking Album Art row to turn showArt off")
+	expectedCycle := []ArtMode{ArtSmooth, ArtBlocks, ArtOff}
+	for _, want := range expectedCycle {
+		m, _ = clickAt(m, boxX0+6, boxY0+4) // Row 0 in General tab: Album Art
+		if m.artMode != want {
+			t.Fatalf("expected clicking Album Art row to cycle to %q, got %q", want, m.artMode)
+		}
 	}
 	reloaded := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{})
-	if reloaded.showArt {
-		t.Fatalf("expected Album Art=false to persist across restart")
+	if reloaded.artMode != ArtOff {
+		t.Fatalf("expected Album Art mode %q to persist across restart, got %q", ArtOff, reloaded.artMode)
+	}
+}
+
+func TestUrduRTLDualPaneIsolation(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	m := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{InitialTab: TabLyrics})
+	nextM, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 28})
+	m = nextM.(Model)
+	m.queue.PlaySingle(catalog.Track{ID: "u1", VideoID: "u1", Kind: "song", Title: "Alfaaz", Artist: "Hamza Malik, Zain Zohaib", Seconds: 185, Available: true})
+	m.queue.AppendAutoplay([]catalog.Track{
+		{ID: "u2", VideoID: "u2", Kind: "song", Title: "Heer", Artist: "Afusic", Seconds: 196, Available: true},
+		{ID: "u3", VideoID: "u3", Kind: "song", Title: "Pal Pal", Artist: "Afusic", Seconds: 190, Available: true},
+		{ID: "u4", VideoID: "u4", Kind: "song", Title: "Paro", Artist: "Aditya Rikhari", Seconds: 170, Available: true},
+	})
+	m.lyrics = catalog.LyricsResult{
+		Source: "Synced",
+		Lines: []catalog.LyricLine{
+			{Start: 0, End: 5000, Text: "پتا نہیں چلا، ہم بدل گئے"},
+			{Start: 5000, End: 10000, Text: "تیرے دیدار سے پہلے"},
+			{Start: 10000, End: 15000, Text: "الفاظ ہی نہیں ہیں"},
+		},
+	}
+
+	view := m.View()
+	if lipgloss.Height(view) != 28 {
+		t.Fatalf("expected height 28, got %d", lipgloss.Height(view))
+	}
+	for i, ln := range strings.Split(view, "\n") {
+		if lipgloss.Width(ln) > 140 {
+			t.Fatalf("line %d exceeded 140 cols: %d", i, lipgloss.Width(ln))
+		}
+		if containsRTL(ln) {
+			stripped := ansi.Strip(ln)
+			if !strings.Contains(stripped, "ˑ") {
+				t.Fatalf("expected RTL line %d to contain LTR Bidi isolation guard: %q", i, stripped)
+			}
+		}
 	}
 }
 
