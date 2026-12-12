@@ -116,10 +116,14 @@ type Model struct {
 	width  int
 	height int
 
-	tab        Tab
-	libTab     LibTab
-	focusQueue bool
-	showHelp   bool
+	tab          Tab
+	libTab       LibTab
+	focusQueue   bool
+	showHelp     bool
+	showSettings bool
+
+	themeIdx       int
+	settingsCursor int
 
 	searchInput  textinput.Model
 	searchFilter int
@@ -176,23 +180,30 @@ type Options struct {
 }
 
 func NewModel(client *catalog.Client, ply player.Player, opts Options) Model {
+	saved := loadUserSettings()
+	th, themeIdx := ThemeByID(saved.ThemeID)
+	styles := NewStylesForTheme(th)
+
 	ti := textinput.New()
 	ti.Placeholder = "Search songs, albums, artists, playlists, or paste YouTube URL..."
 	ti.CharLimit = 256
 	ti.Prompt = "> "
 	ti.Width = 60
+	ti.PromptStyle = lipgloss.NewStyle().Foreground(th.Accent)
+	ti.TextStyle = lipgloss.NewStyle().Foreground(th.Text)
+	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(th.Muted)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
-	sp.Style = lipgloss.NewStyle().Foreground(colorAccent)
+	sp.Style = lipgloss.NewStyle().Foreground(th.Accent)
 
 	pr := progress.New(
-		progress.WithSolidFill(string(colorAccent)),
+		progress.WithSolidFill(string(th.Accent)),
 		progress.WithoutPercentage(),
 	)
 	pr.Full = '━'
 	pr.Empty = '─'
-	pr.EmptyColor = string(colorBorder)
+	pr.EmptyColor = string(th.Border)
 
 	vp := viewport.New(60, 12)
 
@@ -200,6 +211,9 @@ func NewModel(client *catalog.Client, ply player.Player, opts Options) Model {
 	lib := catalog.LoadLibrary()
 
 	quality := opts.Quality
+	if quality == "" {
+		quality = saved.Quality
+	}
 	if quality == "" {
 		quality = "standard"
 	}
@@ -210,7 +224,8 @@ func NewModel(client *catalog.Client, ply player.Player, opts Options) Model {
 		mpris:        opts.MPRIS,
 		queue:        q,
 		lib:          lib,
-		styles:       NewStyles(),
+		styles:       styles,
+		themeIdx:     themeIdx,
 		tab:          opts.InitialTab,
 		initialTab:   opts.InitialTab,
 		initialQuery: strings.TrimSpace(opts.InitialQuery),
@@ -771,6 +786,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 
+	if m.showSettings {
+		return m.handleSettingsKey(key)
+	}
+
 	// Search text input focus handling
 	if m.searchInput.Focused() {
 		switch key {
@@ -809,6 +828,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
 		return tea.Quit
 	case "?":
 		m.showHelp = true
+		return nil
+	case "o", "0":
+		m.openSettings()
 		return nil
 	case "/":
 		m.tab = TabSearch
@@ -1194,6 +1216,10 @@ func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		return nil
 	}
 
+	if m.showSettings {
+		return m.handleSettingsMouse(msg)
+	}
+
 	subBar, subZones := m.subBarLayout()
 	lm := m.computeLayout(subBar)
 
@@ -1242,6 +1268,9 @@ func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			return m.switchTab(TabHome, false)
 		case id == "right:search":
 			return m.switchTab(TabSearch, true)
+		case id == "right:settings":
+			m.openSettings()
+			return nil
 		case id == "right:help":
 			m.showHelp = true
 			return nil
@@ -1478,6 +1507,170 @@ func (m *Model) handleQueuePaneClick(relX, relY, w, h int) tea.Cmd {
 	return nil
 }
 
+func (m *Model) openSettings() {
+	m.searchInput.Blur()
+	m.showSettings = true
+	m.settingsCursor = m.themeIdx
+}
+
+func (m *Model) persistSettings() {
+	if m.themeIdx < 0 || m.themeIdx >= len(Themes) {
+		return
+	}
+	_ = saveUserSettings(userSettings{
+		ThemeID: Themes[m.themeIdx].ID,
+		Quality: m.quality,
+	})
+}
+
+func (m *Model) applyThemeByIndex(idx int, persist bool) {
+	if idx < 0 || idx >= len(Themes) {
+		return
+	}
+	th := Themes[idx]
+	m.themeIdx = idx
+	m.styles = NewStylesForTheme(th)
+	m.spinner.Style = lipgloss.NewStyle().Foreground(th.Accent)
+	m.progress.FullColor = string(th.Accent)
+	m.progress.EmptyColor = string(th.Border)
+	m.searchInput.PromptStyle = lipgloss.NewStyle().Foreground(th.Accent)
+	m.searchInput.TextStyle = lipgloss.NewStyle().Foreground(th.Text)
+	m.searchInput.PlaceholderStyle = lipgloss.NewStyle().Foreground(th.Muted)
+	if persist {
+		m.persistSettings()
+	}
+}
+
+func (m Model) settingsTotalRows() int {
+	// Themes + Quality + Autoplay + Shuffle + Repeat
+	return len(Themes) + 4
+}
+
+func (m Model) settingsMetrics() (boxX0, boxY0, modalW, modalH, avail, start, end int) {
+	w := max(24, m.width)
+	h := max(12, m.height)
+	modalW = min(66, max(36, w-6))
+	modalH = min(22, max(10, h-4))
+	boxX0 = max(0, (w-modalW)/2)
+	boxY0 = max(0, (h-modalH)/2)
+	// top border (1) + header (1) + divider (1) + footer hint (1) + bottom border (1)
+	avail = max(1, modalH-5)
+	total := m.settingsTotalRows()
+	if m.settingsCursor >= avail {
+		start = m.settingsCursor - avail + 1
+	}
+	end = min(total, start+avail)
+	return
+}
+
+func (m *Model) handleSettingsKey(key string) tea.Cmd {
+	total := m.settingsTotalRows()
+	switch key {
+	case "esc", "o", "0", "q":
+		m.showSettings = false
+		return nil
+	case "up", "k":
+		if m.settingsCursor > 0 {
+			m.settingsCursor--
+			if m.settingsCursor < len(Themes) {
+				m.applyThemeByIndex(m.settingsCursor, true)
+			}
+		}
+		return nil
+	case "down", "j":
+		if m.settingsCursor+1 < total {
+			m.settingsCursor++
+			if m.settingsCursor < len(Themes) {
+				m.applyThemeByIndex(m.settingsCursor, true)
+			}
+		}
+		return nil
+	case "enter", " ", "right", "left":
+		return m.activateSettingsRow(m.settingsCursor)
+	}
+	return nil
+}
+
+func (m *Model) handleSettingsMouse(msg tea.MouseMsg) tea.Cmd {
+	boxX0, boxY0, modalW, modalH, _, start, end := m.settingsMetrics()
+	total := m.settingsTotalRows()
+
+	if msg.Button == tea.MouseButtonWheelUp {
+		if m.settingsCursor > 0 {
+			m.settingsCursor--
+			if m.settingsCursor < len(Themes) {
+				m.applyThemeByIndex(m.settingsCursor, true)
+			}
+		}
+		return nil
+	}
+	if msg.Button == tea.MouseButtonWheelDown {
+		if m.settingsCursor+1 < total {
+			m.settingsCursor++
+			if m.settingsCursor < len(Themes) {
+				m.applyThemeByIndex(m.settingsCursor, true)
+			}
+		}
+		return nil
+	}
+	if msg.Button != tea.MouseButtonLeft {
+		return nil
+	}
+
+	// Clicking outside modal closes Settings
+	if msg.X < boxX0 || msg.X >= boxX0+modalW || msg.Y < boxY0 || msg.Y >= boxY0+modalH {
+		m.showSettings = false
+		return nil
+	}
+	// Clicking top-right [× Close] or bottom hint
+	if msg.Y == boxY0+1 && msg.X >= boxX0+modalW-12 {
+		m.showSettings = false
+		return nil
+	}
+	listY0 := boxY0 + 3
+	if msg.Y >= listY0 && msg.Y < listY0+(end-start) {
+		idx := start + (msg.Y - listY0)
+		m.settingsCursor = idx
+		return m.activateSettingsRow(idx)
+	}
+	return nil
+}
+
+func (m *Model) activateSettingsRow(idx int) tea.Cmd {
+	if idx >= 0 && idx < len(Themes) {
+		m.applyThemeByIndex(idx, true)
+		m.setToast("Theme: "+Themes[idx].Name, false)
+		return nil
+	}
+	switch idx - len(Themes) {
+	case 0:
+		if m.quality == "standard" {
+			m.quality = "saver"
+		} else {
+			m.quality = "standard"
+		}
+		m.persistSettings()
+		m.setToast("Quality: "+m.quality, false)
+	case 1:
+		return m.toggleAutoplay()
+	case 2:
+		m.toggleShuffle()
+	case 3:
+		return m.cycleRepeat()
+	}
+	return nil
+}
+
+func bgSpan(s string, bg lipgloss.Color) string {
+	if s == "" {
+		return ""
+	}
+	if bg == "" {
+		return s
+	}
+	return lipgloss.NewStyle().Background(bg).Render(s)
+}
+
 func (m *Model) handlePlayerCardClick(x, relY int) tea.Cmd {
 	_, topZones, barX0, barW := m.playerLayout()
 	switch relY {
@@ -1664,6 +1857,7 @@ func (m Model) computeLayout(subBar string) layoutMetrics {
 func (m Model) View() string {
 	w := max(24, m.width)
 	h := max(12, m.height)
+	th := m.styles.Theme
 
 	if m.showHelp {
 		lines := []string{
@@ -1675,7 +1869,7 @@ func (m Model) View() string {
 			"Queue              e add to queue (before Autoplay) · N play next · d remove · K/J move · c clear",
 			"Playback           Space play/pause · n next · p prev · ←/→ seek ±5s · +/- volume · m mute",
 			"Lyrics             ↑/↓ scroll · c re-center auto-follow · click line to seek",
-			"Modes & Actions    a toggle Autoplay · s Shuffle · r Repeat · R start Radio · L like song · q quit",
+			"Modes & Settings   a Autoplay · s Shuffle · r Repeat · R Radio · L Like · o/0 Settings · q Quit",
 			"",
 			m.styles.Muted.Render("Press ? / Esc or click anywhere to close"),
 		}
@@ -1686,7 +1880,11 @@ func (m Model) View() string {
 			}
 		}
 		help := strings.Join(lines, "\n")
-		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.styles.HelpBox.Render(help))
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.styles.HelpBox.Render(help), lipgloss.WithWhitespaceBackground(th.Bg))
+	}
+
+	if m.showSettings {
+		return m.renderSettingsView()
 	}
 
 	header, _ := m.headerLayout()
@@ -1706,17 +1904,17 @@ func (m Model) View() string {
 		mainLines := strings.Split(m.renderMainPane(mainInnerW, lm.paneInnerH), "\n")
 		queueLines := strings.Split(m.renderQueuePane(queueInnerW, lm.paneInnerH), "\n")
 
-		mainBorder := colorBorder
+		mainBorder := th.Border
 		if !m.focusQueue {
-			mainBorder = colorAccent
+			mainBorder = th.Accent
 		}
-		queueBorder := colorBorder
+		queueBorder := th.Border
 		if m.focusQueue {
-			queueBorder = colorAccent
+			queueBorder = th.Accent
 		}
 
-		leftBox := renderRoundedBox(mainLines, lm.mainOuterW, lm.paneOuterH, 1, mainBorder, "")
-		rightBox := renderRoundedBox(queueLines, lm.queueOuterW, lm.paneOuterH, lm.mainOuterW+2, queueBorder, "")
+		leftBox := renderRoundedBox(mainLines, lm.mainOuterW, lm.paneOuterH, 1, mainBorder, th.Bg)
+		rightBox := renderRoundedBox(queueLines, lm.queueOuterW, lm.paneOuterH, lm.mainOuterW+2, queueBorder, th.Bg)
 		body = joinSideBySide(leftBox, rightBox, lm.mainOuterW)
 	} else {
 		paneOuterW := lm.w
@@ -1727,7 +1925,7 @@ func (m Model) View() string {
 		} else {
 			content = m.renderMainPane(paneInnerW, lm.paneInnerH)
 		}
-		boxLines := renderRoundedBox(strings.Split(content, "\n"), paneOuterW, lm.paneOuterH, 1, colorAccent, "")
+		boxLines := renderRoundedBox(strings.Split(content, "\n"), paneOuterW, lm.paneOuterH, 1, th.Accent, th.Bg)
 		for i := range boxLines {
 			boxLines[i] += "\x1b[K"
 		}
@@ -1743,6 +1941,139 @@ func (m Model) View() string {
 		parts = append(parts, footerBar)
 	}
 	return strings.Join(parts, "\n")
+}
+
+func (m Model) renderSettingsView() string {
+	w := max(24, m.width)
+	h := max(12, m.height)
+	th := m.styles.Theme
+	boxX0, boxY0, modalW, modalH, _, start, end := m.settingsMetrics()
+	innerW := max(16, modalW-4)
+
+	surf := func(fg lipgloss.Color, bold bool, s string) string {
+		st := lipgloss.NewStyle().Foreground(fg).Background(th.Surface)
+		if bold {
+			st = st.Bold(true)
+		}
+		return st.Render(s)
+	}
+	surfBg := func(n int) string {
+		if n <= 0 {
+			return ""
+		}
+		return lipgloss.NewStyle().Background(th.Surface).Render(strings.Repeat(" ", n))
+	}
+
+	headLeft := surf(th.Accent, true, "⚙  SETTINGS · THEMES")
+	headRight := surf(th.Muted, false, "[× Close]")
+	headGap := max(1, innerW-ansi.StringWidth(headLeft)-ansi.StringWidth(headRight))
+	headLine := headLeft + surfBg(headGap) + headRight
+	divider := surf(th.Border, false, strings.Repeat("─", innerW))
+
+	content := []string{headLine, divider}
+
+	for i := start; i < end; i++ {
+		selected := i == m.settingsCursor
+		if i < len(Themes) {
+			t := Themes[i]
+			active := i == m.themeIdx
+			bullet := "○ "
+			if active {
+				bullet = "● "
+			}
+			rowBg := th.Surface
+			nameFG := th.Text
+			bulletFG := th.Muted
+			if active {
+				bulletFG = th.Accent
+			}
+			if selected {
+				rowBg = th.HighlightBg
+				nameFG = th.Accent
+				bulletFG = th.Accent
+			}
+			sp := lipgloss.NewStyle().Background(rowBg).Render(" ")
+			swatches := lipgloss.NewStyle().Foreground(t.Bg).Background(rowBg).Render("██") + sp +
+				lipgloss.NewStyle().Foreground(t.Surface).Background(rowBg).Render("██") + sp +
+				lipgloss.NewStyle().Foreground(t.Accent).Background(rowBg).Render("██") + sp +
+				lipgloss.NewStyle().Foreground(t.Text).Background(rowBg).Render("██")
+			swatchW := ansi.StringWidth(swatches)
+			availName := max(6, innerW-4-swatchW-2)
+			nameStr := truncate(t.Name, availName)
+			leftPart := lipgloss.NewStyle().Foreground(bulletFG).Background(rowBg).Bold(active || selected).Render(bullet) +
+				lipgloss.NewStyle().Foreground(nameFG).Background(rowBg).Bold(active || selected).Render(nameStr)
+			gapW := max(1, innerW-2-ansi.StringWidth(leftPart)-swatchW)
+			rowInner := leftPart + lipgloss.NewStyle().Background(rowBg).Render(strings.Repeat(" ", gapW)) + swatches
+			if selected {
+				content = append(content, highlightLine(rowInner, innerW, th))
+			} else {
+				content = append(content, surfBg(2)+rowInner)
+			}
+		} else {
+			label := ""
+			val := ""
+			switch i - len(Themes) {
+			case 0:
+				label = "Audio Quality"
+				val = m.quality
+			case 1:
+				label = "Autoplay Recommendations"
+				if m.autoplay {
+					val = "On"
+				} else {
+					val = "Off"
+				}
+			case 2:
+				label = "Shuffle"
+				if m.shuffle {
+					val = "On"
+				} else {
+					val = "Off"
+				}
+			case 3:
+				label = "Repeat Mode"
+				val = m.repeat.String()
+			}
+			rowBg := th.Surface
+			fg := th.Text
+			if selected {
+				rowBg = th.HighlightBg
+				fg = th.Accent
+			}
+			leftPart := lipgloss.NewStyle().Foreground(fg).Background(rowBg).Bold(selected).Render(truncate(label, max(6, innerW-14)))
+			valPart := lipgloss.NewStyle().Foreground(th.Accent).Background(rowBg).Bold(true).Render(val)
+			gapW := max(1, innerW-2-ansi.StringWidth(leftPart)-ansi.StringWidth(valPart))
+			rowInner := leftPart + lipgloss.NewStyle().Background(rowBg).Render(strings.Repeat(" ", gapW)) + valPart
+			if selected {
+				content = append(content, highlightLine(rowInner, innerW, th))
+			} else {
+				content = append(content, surfBg(2)+rowInner)
+			}
+		}
+	}
+
+	for len(content) < modalH-3 {
+		content = append(content, surfBg(innerW))
+	}
+	hintText := truncate("↑ ↓ Theme/Move   Enter/Click Toggle   Esc Close", innerW)
+	content = append(content, surf(th.Muted, false, hintText)+surfBg(max(0, innerW-ansi.StringWidth(hintText))))
+
+	box := renderRoundedBox(content, modalW, modalH, boxX0+1, th.Accent, th.Surface)
+	fullBlank := bgSpan(strings.Repeat(" ", w), th.Bg)
+	leftPad := bgSpan(strings.Repeat(" ", boxX0), th.Bg)
+	rightPad := bgSpan(strings.Repeat(" ", max(0, w-boxX0-modalW)), th.Bg)
+
+	var out []string
+	for y := 0; y < boxY0; y++ {
+		out = append(out, fullBlank)
+	}
+	for _, ln := range box {
+		out = append(out, leftPad+ln+rightPad)
+	}
+	for len(out) < h {
+		out = append(out, fullBlank)
+	}
+	return strings.Join(out, "\n")
 }
 
 func wrapInlineTokensWithZones(tokens []string, ids []string, startY, startX, maxWidth int) (string, []rectZone) {
@@ -1784,6 +2115,7 @@ func wrapInlineTokensWithZones(tokens []string, ids []string, startY, startX, ma
 
 func (m Model) subBarLayout() (string, []rectZone) {
 	w := max(24, m.width)
+	th := m.styles.Theme
 	switch m.tab {
 	case TabSearch:
 		if m.inCollection {
@@ -1804,10 +2136,11 @@ func (m Model) subBarLayout() (string, []rectZone) {
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(func() lipgloss.Color {
 				if m.searchInput.Focused() {
-					return colorAccent
+					return th.Accent
 				}
-				return colorBorder
+				return th.Border
 			}()).
+			Background(th.Bg).
 			Padding(0, 1).
 			Width(max(20, w-2)).
 			Render(m.searchInput.View())
@@ -1818,7 +2151,7 @@ func (m Model) subBarLayout() (string, []rectZone) {
 		}
 		chipRowStr, chipZones := wrapInlineTokensWithZones(chips, ids, 1+boxH, 1, max(20, w-2))
 		zones = append(zones, chipZones...)
-		return searchBox + "\n" + " " + chipRowStr, zones
+		return searchBox + "\n" + bgSpan(" ", th.Bg) + chipRowStr, zones
 	case TabLibrary:
 		if m.inCollection {
 			return "", nil
@@ -1837,9 +2170,9 @@ func (m Model) subBarLayout() (string, []rectZone) {
 		row, zones := wrapInlineTokensWithZones(chips, ids, 1, 1, max(20, w-2))
 		hint := m.styles.Muted.Render("[ / ] switch")
 		if lipgloss.Width(row)+2+lipgloss.Width(hint) <= w-2 {
-			row += "  " + hint
+			row += bgSpan("  ", th.Bg) + hint
 		}
-		return " " + row, zones
+		return bgSpan(" ", th.Bg) + row, zones
 	}
 	return "", nil
 }
@@ -1911,7 +2244,7 @@ func joinSideBySide(left, right []string, mainOuterW int) string {
 	return strings.Join(out, "\n")
 }
 
-func highlightLine(styledContent string, innerW int) string {
+func highlightLine(styledContent string, innerW int, th Theme) string {
 	if innerW <= 3 {
 		return styledContent
 	}
@@ -1921,13 +2254,13 @@ func highlightLine(styledContent string, innerW int) string {
 		visW = ansi.StringWidth(styledContent)
 	}
 	rem := max(0, innerW-2-visW)
-	bar := lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Render("▎")
-	space := lipgloss.NewStyle().Background(colorHighlightBg).Render(" ")
-	tail := lipgloss.NewStyle().Background(colorHighlightBg).Render(strings.Repeat(" ", rem))
+	bar := lipgloss.NewStyle().Foreground(th.Accent).Background(th.HighlightBg).Render("▎")
+	space := lipgloss.NewStyle().Background(th.HighlightBg).Render(" ")
+	tail := lipgloss.NewStyle().Background(th.HighlightBg).Render(strings.Repeat(" ", rem))
 	return bar + space + styledContent + tail
 }
 
-func renderTrackBar(width int, ratio float64, bg lipgloss.Color) string {
+func renderTrackBar(width int, ratio float64, th Theme, bg lipgloss.Color) string {
 	if width <= 0 {
 		return ""
 	}
@@ -1945,8 +2278,8 @@ func renderTrackBar(width int, ratio float64, bg lipgloss.Color) string {
 		filled = width
 	}
 	empty := width - filled
-	fStyle := lipgloss.NewStyle().Foreground(colorAccent)
-	eStyle := lipgloss.NewStyle().Foreground(colorBorder)
+	fStyle := lipgloss.NewStyle().Foreground(th.Accent)
+	eStyle := lipgloss.NewStyle().Foreground(th.Border)
 	if bg != "" {
 		fStyle = fStyle.Background(bg)
 		eStyle = eStyle.Background(bg)
@@ -1956,6 +2289,7 @@ func renderTrackBar(width int, ratio float64, bg lipgloss.Color) string {
 
 func (m Model) headerLayout() (string, []xZone) {
 	w := max(24, m.width)
+	th := m.styles.Theme
 	compact := w < 80
 	logo := m.styles.LogoBadge.Render("♫ RESONA")
 	if w < 60 {
@@ -1989,7 +2323,7 @@ func (m Model) headerLayout() (string, []xZone) {
 		}
 	}
 
-	surfSpace := lipgloss.NewStyle().Background(colorSurface).Render(" ")
+	surfSpace := lipgloss.NewStyle().Background(th.Surface).Render(" ")
 	var zones []xZone
 	curX := 1 // HeaderBar left Padding(0, 1)
 	logoW := lipgloss.Width(logo)
@@ -2013,9 +2347,9 @@ func (m Model) headerLayout() (string, []xZone) {
 	left := logo + surfSpace + strings.Join(pills, surfSpace)
 	availRight := w - 2 - lipgloss.Width(left) - 1
 
-	surfMuted := lipgloss.NewStyle().Foreground(colorMuted).Background(colorSurface)
-	surfAccent := lipgloss.NewStyle().Foreground(colorAccent).Background(colorSurface).Bold(true)
-	surfErr := lipgloss.NewStyle().Foreground(colorError).Background(colorSurface).Bold(true)
+	surfMuted := lipgloss.NewStyle().Foreground(th.Muted).Background(th.Surface)
+	surfAccent := lipgloss.NewStyle().Foreground(th.Accent).Background(th.Surface).Bold(true)
+	surfErr := lipgloss.NewStyle().Foreground(th.Error).Background(th.Surface).Bold(true)
 
 	type rightBtn struct {
 		id   string
@@ -2037,16 +2371,24 @@ func (m Model) headerLayout() (string, []xZone) {
 		} else if availRight >= 2 {
 			right = m.spinner.View()
 		}
-	case availRight >= 28:
+	case availRight >= 38:
 		rightBtns = []rightBtn{
 			{id: "right:search", text: "/ Search"},
+			{id: "right:settings", text: "o Settings"},
+			{id: "right:help", text: "? Help"},
+			{id: "right:quit", text: "q Quit"},
+		}
+	case availRight >= 24:
+		rightBtns = []rightBtn{
+			{id: "right:settings", text: "o Theme"},
 			{id: "right:help", text: "? Help"},
 			{id: "right:quit", text: "q Quit"},
 		}
 	case availRight >= 12:
 		rightBtns = []rightBtn{
-			{id: "right:help", text: "? Help"},
-			{id: "right:quit", text: "q Quit"},
+			{id: "right:settings", text: "o"},
+			{id: "right:help", text: "?"},
+			{id: "right:quit", text: "q"},
 		}
 	}
 
@@ -2063,7 +2405,7 @@ func (m Model) headerLayout() (string, []xZone) {
 		rightBtns = nil
 	}
 	gap := max(1, w-2-lipgloss.Width(left)-lipgloss.Width(right))
-	line := left + lipgloss.NewStyle().Background(colorSurface).Render(strings.Repeat(" ", gap)) + right
+	line := left + lipgloss.NewStyle().Background(th.Surface).Render(strings.Repeat(" ", gap)) + right
 	if len(rightBtns) > 0 {
 		rx := 1 + lipgloss.Width(left) + gap
 		for _, b := range rightBtns {
@@ -2142,17 +2484,18 @@ func (m Model) lyricsWindow(h int) (headLines, avail, footerReserve, start, end,
 
 func (m *Model) renderLyricsPane(w, h int) string {
 	cur, hasCur := m.queue.Current()
+	th := m.styles.Theme
 
 	kickerText := "LYRICS / NOW PLAYING"
 	if w < 36 {
 		kickerText = "LYRICS"
 	}
-	kicker := lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(kickerText)
+	kicker := lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Bold(true).Render(kickerText)
 
 	badge := ""
 	if len(m.lyrics.Lines) > 0 {
 		if m.lyricsFollow {
-			badge = lipgloss.NewStyle().Foreground(colorAccent).Render("● SYNCED")
+			badge = lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Render("● SYNCED")
 		} else {
 			badge = m.styles.Muted.Render("● PAUSED")
 		}
@@ -2162,18 +2505,18 @@ func (m *Model) renderLyricsPane(w, h int) string {
 
 	topLine := kicker
 	if badge != "" && w > lipgloss.Width(kicker)+lipgloss.Width(badge)+1 {
-		topLine += strings.Repeat(" ", w-lipgloss.Width(kicker)-lipgloss.Width(badge)) + badge
+		topLine += bgSpan(strings.Repeat(" ", w-lipgloss.Width(kicker)-lipgloss.Width(badge)), th.Bg) + badge
 	}
 	lines := []string{topLine}
 
 	if hasCur && h >= 7 {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(truncate(cur.Title, max(8, w))))
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render(truncate(cur.Title, max(8, w))))
 		if cur.Artist != "" && h >= 8 {
 			lines = append(lines, m.styles.Muted.Render(truncate(cur.Artist, max(8, w))))
 		}
 	}
 	if h >= 5 {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorBorder).Render(strings.Repeat("─", max(8, w))))
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render(strings.Repeat("─", max(8, w))))
 	}
 
 	_, avail, footerReserve, start, end, active := m.lyricsWindow(h)
@@ -2190,12 +2533,12 @@ func (m *Model) renderLyricsPane(w, h int) string {
 			}
 			clipped := truncate(text, max(4, w-7))
 			if i == active {
-				activeStr := lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Bold(true).Render("▶  " + clipped)
-				lines = append(lines, highlightLine(activeStr, w))
+				activeStr := lipgloss.NewStyle().Foreground(th.Accent).Background(th.HighlightBg).Bold(true).Render("▶  " + clipped)
+				lines = append(lines, highlightLine(activeStr, w, th))
 			} else if active >= 0 && i < active {
-				lines = append(lines, "   "+m.styles.Muted.Render("·  "+clipped))
+				lines = append(lines, bgSpan("   ", th.Bg)+m.styles.Muted.Render("·  "+clipped))
 			} else {
-				lines = append(lines, "   "+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
+				lines = append(lines, bgSpan("   ", th.Bg)+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
 			}
 		}
 	} else if strings.TrimSpace(m.lyrics.Lyrics) != "" {
@@ -2203,7 +2546,7 @@ func (m *Model) renderLyricsPane(w, h int) string {
 		m.lyricsScroll = start
 		for i := start; i < end; i++ {
 			clipped := truncate(strings.TrimSpace(rawLines[i]), max(4, w-7))
-			lines = append(lines, "   "+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
+			lines = append(lines, bgSpan("   ", th.Bg)+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
 		}
 	} else {
 		msg := "Play a song to view synchronized lyrics."
@@ -2295,6 +2638,7 @@ func (m *Model) renderMainPane(w, h int) string {
 		return m.renderLyricsPane(w, h)
 	}
 
+	th := m.styles.Theme
 	rows := m.mainRows()
 	heading := "DISCOVER"
 	switch {
@@ -2326,15 +2670,15 @@ func (m *Model) renderMainPane(w, h int) string {
 	if trackCount > 0 {
 		rightMeta = m.styles.Muted.Render(fmt.Sprintf("%d items", trackCount))
 	}
-	headLeft := lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(truncate(heading, max(8, w-lipgloss.Width(rightMeta)-2)))
+	headLeft := lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Bold(true).Render(truncate(heading, max(8, w-lipgloss.Width(rightMeta)-2)))
 	headLine := headLeft
 	if rightMeta != "" && w > lipgloss.Width(headLeft)+lipgloss.Width(rightMeta)+1 {
-		headLine += strings.Repeat(" ", w-lipgloss.Width(headLeft)-lipgloss.Width(rightMeta)) + rightMeta
+		headLine += bgSpan(strings.Repeat(" ", w-lipgloss.Width(headLeft)-lipgloss.Width(rightMeta)), th.Bg) + rightMeta
 	}
 
 	lines := []string{headLine}
 	if h >= 5 {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorBorder).Render(strings.Repeat("─", max(8, w))))
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render(strings.Repeat("─", max(8, w))))
 	}
 
 	_, _, footerReserve, start, end := m.mainListWindow(len(rows), h)
@@ -2362,7 +2706,7 @@ func (m *Model) renderMainPane(w, h int) string {
 	for i := start; i < end; i++ {
 		r := rows[i]
 		if r.Header {
-			lines = append(lines, "  "+lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(truncate(r.Label, max(8, w-2))))
+			lines = append(lines, bgSpan("  ", th.Bg)+lipgloss.NewStyle().Foreground(th.Accent).Background(th.Bg).Bold(true).Render(truncate(r.Label, max(8, w-2))))
 			continue
 		}
 		t := r.Track
@@ -2399,23 +2743,23 @@ func (m *Model) renderMainPane(w, h int) string {
 		clipped := truncate(label, max(6, bodyW-reserved))
 
 		if selected {
-			hiTitle := lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Bold(true).Render(truncate(prefix+t.Title, max(6, bodyW-reserved)))
+			hiTitle := lipgloss.NewStyle().Foreground(th.Accent).Background(th.HighlightBg).Bold(true).Render(truncate(prefix+t.Title, max(6, bodyW-reserved)))
 			hiMeta := ""
 			remTitle := max(0, bodyW-reserved-ansi.StringWidth(hiTitle))
 			if meta != "" && remTitle > 5 {
-				hiMeta = lipgloss.NewStyle().Foreground(colorMuted).Background(colorHighlightBg).Render(truncate(" · "+meta, remTitle))
+				hiMeta = lipgloss.NewStyle().Foreground(th.Muted).Background(th.HighlightBg).Render(truncate(" · "+meta, remTitle))
 			}
 			hiLiked := ""
 			if liked != "" {
-				hiLiked = lipgloss.NewStyle().Foreground(colorLiked).Background(colorHighlightBg).Render(liked)
+				hiLiked = lipgloss.NewStyle().Foreground(th.Liked).Background(th.HighlightBg).Render(liked)
 			}
 			leftSeg := hiTitle + hiMeta + hiLiked
 			if dur != "" {
 				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
-				leftSeg += lipgloss.NewStyle().Background(colorHighlightBg).Render(strings.Repeat(" ", gap)) +
-					lipgloss.NewStyle().Foreground(colorMuted).Background(colorHighlightBg).Render(dur)
+				leftSeg += lipgloss.NewStyle().Background(th.HighlightBg).Render(strings.Repeat(" ", gap)) +
+					lipgloss.NewStyle().Foreground(th.Muted).Background(th.HighlightBg).Render(dur)
 			}
-			lines = append(lines, highlightLine(leftSeg, w))
+			lines = append(lines, highlightLine(leftSeg, w, th))
 		} else if playing {
 			leftSeg := m.styles.Accent.Render(clipped)
 			if liked != "" {
@@ -2423,9 +2767,9 @@ func (m *Model) renderMainPane(w, h int) string {
 			}
 			if dur != "" {
 				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
-				leftSeg += strings.Repeat(" ", gap) + m.styles.Muted.Render(dur)
+				leftSeg += bgSpan(strings.Repeat(" ", gap), th.Bg) + m.styles.Muted.Render(dur)
 			}
-			lines = append(lines, "  "+leftSeg)
+			lines = append(lines, bgSpan("  ", th.Bg)+leftSeg)
 		} else {
 			baseTitle := truncate(prefix+t.Title, max(6, bodyW-reserved))
 			leftSeg := m.styles.Row.Render(baseTitle)
@@ -2438,9 +2782,9 @@ func (m *Model) renderMainPane(w, h int) string {
 			}
 			if dur != "" {
 				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
-				leftSeg += strings.Repeat(" ", gap) + m.styles.Muted.Render(dur)
+				leftSeg += bgSpan(strings.Repeat(" ", gap), th.Bg) + m.styles.Muted.Render(dur)
 			}
-			lines = append(lines, "  "+leftSeg)
+			lines = append(lines, bgSpan("  ", th.Bg)+leftSeg)
 		}
 	}
 
@@ -2484,7 +2828,8 @@ func (m Model) queueListWindow(h int) (headLines, avail, footerReserve, start, e
 }
 
 func (m *Model) renderQueuePane(w, h int) string {
-	title := lipgloss.NewStyle().Foreground(colorText).Bold(true).Render("PLAY QUEUE")
+	th := m.styles.Theme
+	title := lipgloss.NewStyle().Foreground(th.Text).Background(th.Bg).Bold(true).Render("PLAY QUEUE")
 	rightBadge := ""
 	if m.autoplay {
 		if w >= 30 {
@@ -2498,14 +2843,14 @@ func (m *Model) renderQueuePane(w, h int) string {
 
 	headLine := title
 	if rightBadge != "" && w > lipgloss.Width(title)+lipgloss.Width(rightBadge)+1 {
-		headLine += strings.Repeat(" ", w-lipgloss.Width(title)-lipgloss.Width(rightBadge)) + rightBadge
+		headLine += bgSpan(strings.Repeat(" ", w-lipgloss.Width(title)-lipgloss.Width(rightBadge)), th.Bg) + rightBadge
 	} else if rightBadge != "" && m.autoplay {
-		headLine = title + " " + m.styles.Accent.Render("Autoplay")
+		headLine = title + bgSpan(" ", th.Bg) + m.styles.Accent.Render("Autoplay")
 	}
 
 	lines := []string{headLine}
 	if h >= 5 {
-		lines = append(lines, lipgloss.NewStyle().Foreground(colorBorder).Render(strings.Repeat("─", max(8, w))))
+		lines = append(lines, lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render(strings.Repeat("─", max(8, w))))
 	}
 
 	_, _, footerReserve, start, end, twoLine := m.queueListWindow(h)
@@ -2546,24 +2891,24 @@ func (m *Model) renderQueuePane(w, h int) string {
 			clippedArtist := truncate(artist, textW)
 
 			if cardHighlight {
-				numFg := colorMuted
-				titleFg := colorText
+				numFg := th.Muted
+				titleFg := th.Text
 				if playing || selected {
-					numFg = colorAccent
-					titleFg = colorAccent
+					numFg = th.Accent
+					titleFg = th.Accent
 				}
-				line1 := lipgloss.NewStyle().Foreground(numFg).Background(colorHighlightBg).Bold(true).Render(num) +
-					lipgloss.NewStyle().Background(colorHighlightBg).Render("  ") +
-					lipgloss.NewStyle().Foreground(titleFg).Background(colorHighlightBg).Bold(true).Render(clippedTitle)
-				line2 := lipgloss.NewStyle().Foreground(colorMuted).Background(colorHighlightBg).Render("    " + clippedArtist)
-				lines = append(lines, highlightLine(line1, w), highlightLine(line2, w))
+				line1 := lipgloss.NewStyle().Foreground(numFg).Background(th.HighlightBg).Bold(true).Render(num) +
+					lipgloss.NewStyle().Background(th.HighlightBg).Render("  ") +
+					lipgloss.NewStyle().Foreground(titleFg).Background(th.HighlightBg).Bold(true).Render(clippedTitle)
+				line2 := lipgloss.NewStyle().Foreground(th.Muted).Background(th.HighlightBg).Render("    " + clippedArtist)
+				lines = append(lines, highlightLine(line1, w, th), highlightLine(line2, w, th))
 			} else {
 				numStr := m.styles.Muted.Render(num)
 				if playing {
 					numStr = m.styles.Accent.Render(num)
 				}
-				line1 := "  " + numStr + "  " + m.styles.Row.Render(clippedTitle)
-				line2 := "      " + m.styles.Muted.Render(clippedArtist)
+				line1 := bgSpan("  ", th.Bg) + numStr + bgSpan("  ", th.Bg) + m.styles.Row.Render(clippedTitle)
+				line2 := bgSpan("      ", th.Bg) + m.styles.Muted.Render(clippedArtist)
 				lines = append(lines, line1, line2)
 			}
 		}
@@ -2578,11 +2923,11 @@ func (m *Model) renderQueuePane(w, h int) string {
 			}
 			label := truncate(mark+it.Title+" · "+it.Artist, max(6, w-2))
 			if selected || (!(m.focusQueue || m.tab == TabQueue) && playing) {
-				lines = append(lines, highlightLine(lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Bold(true).Render(label), w))
+				lines = append(lines, highlightLine(lipgloss.NewStyle().Foreground(th.Accent).Background(th.HighlightBg).Bold(true).Render(label), w, th))
 			} else if playing {
-				lines = append(lines, "  "+m.styles.Accent.Render(label))
+				lines = append(lines, bgSpan("  ", th.Bg)+m.styles.Accent.Render(label))
 			} else {
-				lines = append(lines, "  "+m.styles.Row.Render(label))
+				lines = append(lines, bgSpan("  ", th.Bg)+m.styles.Row.Render(label))
 			}
 		}
 	}
@@ -2599,9 +2944,10 @@ func (m *Model) renderQueuePane(w, h int) string {
 func (m Model) playerLayout() (string, []xZone, int, int) {
 	outerW := max(24, m.width)
 	innerW := max(16, outerW-4)
+	th := m.styles.Theme
 
 	surf := func(fg lipgloss.Color, bold bool, s string) string {
-		st := lipgloss.NewStyle().Foreground(fg).Background(colorSurface)
+		st := lipgloss.NewStyle().Foreground(fg).Background(th.Surface)
 		if bold {
 			st = st.Bold(true)
 		}
@@ -2611,7 +2957,7 @@ func (m Model) playerLayout() (string, []xZone, int, int) {
 		if n <= 0 {
 			return ""
 		}
-		return lipgloss.NewStyle().Background(colorSurface).Render(strings.Repeat(" ", n))
+		return lipgloss.NewStyle().Background(th.Surface).Render(strings.Repeat(" ", n))
 	}
 
 	cur, ok := m.queue.Current()
@@ -2658,25 +3004,25 @@ func (m Model) playerLayout() (string, []xZone, int, int) {
 	if m.muted {
 		volLabel = "VOL MUTE"
 	}
-	modeSegs = append(modeSegs, seg{id: "vol", gap: 0, str: surf(colorMuted, false, volLabel)})
+	modeSegs = append(modeSegs, seg{id: "vol", gap: 0, str: surf(th.Muted, false, volLabel)})
 	if outerW >= 62 {
 		autoLabel := "[AUTO]"
-		autoFG := colorMuted
+		autoFG := th.Muted
 		if m.autoplay {
-			autoFG = colorAccent
+			autoFG = th.Accent
 		}
 		modeSegs = append(modeSegs, seg{id: "auto", gap: 2, str: surf(autoFG, false, autoLabel)})
 		if m.shuffle {
-			modeSegs = append(modeSegs, seg{id: "shuf", gap: 1, str: surf(colorAccent, false, "[SHUF]")})
+			modeSegs = append(modeSegs, seg{id: "shuf", gap: 1, str: surf(th.Accent, false, "[SHUF]")})
 		}
 		if m.repeat != queue.RepeatOff {
-			modeSegs = append(modeSegs, seg{id: "rep", gap: 1, str: surf(colorAccent, false, "[REP:"+m.repeat.String()+"]")})
+			modeSegs = append(modeSegs, seg{id: "rep", gap: 1, str: surf(th.Accent, false, "[REP:"+m.repeat.String()+"]")})
 		}
 	}
 	if ok && m.isLiked(cur.ID) {
-		modeSegs = append(modeSegs, seg{id: "like", gap: 1, str: surf(colorLiked, false, "♥")})
+		modeSegs = append(modeSegs, seg{id: "like", gap: 1, str: surf(th.Liked, false, "♥")})
 	} else if ok && outerW >= 72 {
-		modeSegs = append(modeSegs, seg{id: "like", gap: 1, str: surf(colorMuted, false, "♡")})
+		modeSegs = append(modeSegs, seg{id: "like", gap: 1, str: surf(th.Muted, false, "♡")})
 	}
 
 	var modesBuilder strings.Builder
@@ -2698,9 +3044,9 @@ func (m Model) playerLayout() (string, []xZone, int, int) {
 			}
 		}
 		centerSegs = []seg{
-			{id: "prev", gap: 0, str: surf(colorMuted, false, "|<")},
-			{id: "play", gap: 3, str: surf(colorText, true, playCtr)},
-			{id: "next", gap: 3, str: surf(colorMuted, false, ">|")},
+			{id: "prev", gap: 0, str: surf(th.Muted, false, "|<")},
+			{id: "play", gap: 3, str: surf(th.Text, true, playCtr)},
+			{id: "next", gap: 3, str: surf(th.Muted, false, ">|")},
 		}
 		var cb strings.Builder
 		for _, s := range centerSegs {
@@ -2716,9 +3062,9 @@ func (m Model) playerLayout() (string, []xZone, int, int) {
 	if centerW > 0 {
 		leftMax = max(10, (innerW-centerW)/2-2)
 	}
-	titleFG := colorMuted
+	titleFG := th.Muted
 	if ok {
-		titleFG = colorAccent
+		titleFG = th.Accent
 	}
 	leftStr := surf(titleFG, ok, truncate(stateGlyph+"  "+title, max(8, leftMax)))
 	leftW := ansi.StringWidth(leftStr)
@@ -2766,19 +3112,19 @@ func (m Model) playerLayout() (string, []xZone, int, int) {
 	artistW := 0
 	if artist != "" && innerW >= 64 {
 		clippedArtist := truncate(artist, min(26, innerW/4))
-		artistSeg = surf(colorMuted, false, clippedArtist) + surfBg(3)
+		artistSeg = surf(th.Muted, false, clippedArtist) + surfBg(3)
 		artistW = ansi.StringWidth(artistSeg)
 	}
 	barW := max(8, innerW-artistW-len(posStr)-len(durStr)-4)
 	barX0 := 2 + artistW + len(posStr) + 2
 	botLine := artistSeg +
-		surf(colorMuted, false, posStr) +
+		surf(th.Muted, false, posStr) +
 		surfBg(2) +
-		renderTrackBar(barW, ratio, colorSurface) +
+		renderTrackBar(barW, ratio, th, th.Surface) +
 		surfBg(2) +
-		surf(colorMuted, false, durStr)
+		surf(th.Muted, false, durStr)
 
-	box := renderRoundedBox([]string{topLine, botLine}, outerW, 4, 1, colorBorder, colorSurface)
+	box := renderRoundedBox([]string{topLine, botLine}, outerW, 4, 1, th.Border, th.Surface)
 	for i := range box {
 		box[i] += "\x1b[K"
 	}

@@ -365,3 +365,77 @@ func TestMouseAndTouchClicksAcrossUI(t *testing.T) {
 		t.Fatalf("expected clicking second queue item to switch queue.Index to 1, got %d", m.queue.Index)
 	}
 }
+
+func TestSettingsModalThemesAndPersistence(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	// Verify expected theme families exist: Default + 4 Catppuccin + Tokyo Night + Dracula + extras.
+	required := []string{
+		"resona",
+		"catppuccin-mocha",
+		"catppuccin-macchiato",
+		"catppuccin-frappe",
+		"catppuccin-latte",
+		"tokyo-night",
+		"dracula",
+	}
+	for _, id := range required {
+		got, idx := ThemeByID(id)
+		if got.ID != id || Themes[idx].ID != id {
+			t.Fatalf("missing required theme %q", id)
+		}
+	}
+	if len(Themes) < 10 {
+		t.Fatalf("expected extra curated themes beyond the requested set, got %d", len(Themes))
+	}
+
+	m := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{})
+	nextM, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	m = nextM.(Model)
+
+	// Open Settings via header button click
+	_, hdrZones := m.headerLayout()
+	zSet := findXZone(t, hdrZones, "right:settings")
+	m, _ = clickAt(m, zSet.x0+1, 0)
+	if !m.showSettings {
+		t.Fatalf("expected clicking Settings header button to open settings modal")
+	}
+
+	view := m.View()
+	if lipgloss.Height(view) != 28 {
+		t.Fatalf("expected settings modal view height 28, got %d", lipgloss.Height(view))
+	}
+	for i, ln := range strings.Split(view, "\n") {
+		if lw := lipgloss.Width(ln); lw > 120 {
+			t.Fatalf("settings modal line %d width %d > 120", i, lw)
+		}
+	}
+
+	// Click Catppuccin Latte (index 4 in Themes) inside the modal
+	boxX0, boxY0, _, _, _, start, _ := m.settingsMetrics()
+	latteRow := 4
+	m, _ = clickAt(m, boxX0+6, boxY0+3+(latteRow-start))
+	if m.styles.Theme.ID != "catppuccin-latte" || !m.styles.Theme.IsLight {
+		t.Fatalf("expected clicking Catppuccin Latte row to activate light theme, got %+v", m.styles.Theme.ID)
+	}
+
+	// Reload fresh model and confirm theme persisted
+	reloaded := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{})
+	if reloaded.styles.Theme.ID != "catppuccin-latte" {
+		t.Fatalf("expected persisted theme catppuccin-latte across restart, got %q", reloaded.styles.Theme.ID)
+	}
+
+	// Switch to Tokyo Night by keyboard navigation down twice, then close with Esc
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = nextM.(Model)
+	if m.styles.Theme.ID != "tokyo-night" {
+		t.Fatalf("expected KeyDown in settings to switch live to tokyo-night, got %q", m.styles.Theme.ID)
+	}
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = nextM.(Model)
+	if m.showSettings {
+		t.Fatalf("expected Esc to close settings modal")
+	}
+}
