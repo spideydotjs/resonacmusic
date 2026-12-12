@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -2127,23 +2128,26 @@ func (m Model) playerOnlyLayout() (rendered string, zones []rectZone, barY, barX
 			zones = append(zones, rectZone{id: "toggle-follow", y: 2 + availHero - 1, x0: 2 + leftW + sepW, x1: 2 + innerW})
 		}
 
-		sepCol := bgSpan(" ", th.Bg) + lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render("│") + bgSpan(" ", th.Bg)
+		sepColNum := 3 + leftW + 1
+		sepPos := fmt.Sprintf("\x1b[%dG", sepColNum)
+		borderBar := lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render("│")
+		sepCol := bgSpan(" ", th.Bg) + sepPos + borderBar + bgSpan(" ", th.Bg)
 		rtlGuard := lipgloss.NewStyle().Foreground(th.Bg).Background(th.Bg).Render("ˑ")
 		for r := 0; r < availHero; r++ {
 			l := truncate(leftLines[r], leftW)
-			lw := ansi.StringWidth(l)
+			lw := safeTermWidth(l)
 			if lw < leftW {
 				l += bgSpan(strings.Repeat(" ", leftW-lw), th.Bg)
 			}
 			rr := truncate(rightLines[r], rightW)
-			rw := ansi.StringWidth(rr)
+			rw := safeTermWidth(rr)
 			if rw < rightW {
 				rr += bgSpan(strings.Repeat(" ", rightW-rw), th.Bg)
 			}
 			midSep := sepCol
 			if containsRTL(rr) {
 				// Anchor LTR immediately before right-column RTL lyric so left art/title never reverses
-				midSep = bgSpan(" ", th.Bg) + lipgloss.NewStyle().Foreground(th.Border).Background(th.Bg).Render("│") + rtlGuard
+				midSep = bgSpan(" ", th.Bg) + sepPos + borderBar + rtlGuard
 			}
 			lines = append(lines, l+midSep+rr)
 		}
@@ -2981,7 +2985,7 @@ func renderRoundedBox(content []string, outerW, outerH, startCol1Based int, bord
 			raw = content[i]
 		}
 		raw = truncate(raw, innerW)
-		visW := ansi.StringWidth(raw)
+		visW := safeTermWidth(raw)
 		rem := max(0, innerW-visW)
 		leftPad := padL
 		rightPad := padStyle.Render(strings.Repeat(" ", rem+1))
@@ -3020,10 +3024,10 @@ func highlightLine(styledContent string, innerW int, th Theme) string {
 	if innerW <= 3 {
 		return styledContent
 	}
-	visW := ansi.StringWidth(styledContent)
+	visW := safeTermWidth(styledContent)
 	if visW > innerW-2 {
 		styledContent = truncate(styledContent, innerW-2)
-		visW = ansi.StringWidth(styledContent)
+		visW = safeTermWidth(styledContent)
 	}
 	rem := max(0, innerW-2-visW)
 	bar := lipgloss.NewStyle().Foreground(th.Accent).Background(th.HighlightBg).Render("▎")
@@ -3605,7 +3609,7 @@ func (m *Model) renderMainPane(w, h int) string {
 		if selected {
 			hiTitle := lipgloss.NewStyle().Foreground(th.Accent).Background(th.HighlightBg).Bold(true).Render(truncate(prefix+t.Title, max(6, bodyW-reserved)))
 			hiMeta := ""
-			remTitle := max(0, bodyW-reserved-ansi.StringWidth(hiTitle))
+			remTitle := max(0, bodyW-reserved-safeTermWidth(hiTitle))
 			if meta != "" && remTitle > 5 {
 				hiMeta = lipgloss.NewStyle().Foreground(th.Muted).Background(th.HighlightBg).Render(truncate(" · "+meta, remTitle))
 			}
@@ -3618,7 +3622,7 @@ func (m *Model) renderMainPane(w, h int) string {
 				if containsRTL(label) {
 					leftSeg += lipgloss.NewStyle().Foreground(th.HighlightBg).Background(th.HighlightBg).Render("ˑ")
 				}
-				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
+				gap := max(1, bodyW-safeTermWidth(leftSeg)-len(dur))
 				leftSeg += lipgloss.NewStyle().Background(th.HighlightBg).Render(strings.Repeat(" ", gap)) +
 					lipgloss.NewStyle().Foreground(th.Muted).Background(th.HighlightBg).Render(dur)
 			}
@@ -3632,14 +3636,14 @@ func (m *Model) renderMainPane(w, h int) string {
 				if containsRTL(clipped) {
 					leftSeg += lipgloss.NewStyle().Foreground(th.Bg).Background(th.Bg).Render("ˑ")
 				}
-				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
+				gap := max(1, bodyW-safeTermWidth(leftSeg)-len(dur))
 				leftSeg += bgSpan(strings.Repeat(" ", gap), th.Bg) + m.styles.Muted.Render(dur)
 			}
 			lines = append(lines, bgSpan("  ", th.Bg)+leftSeg)
 		} else {
 			baseTitle := truncate(prefix+t.Title, max(6, bodyW-reserved))
 			leftSeg := m.styles.Row.Render(baseTitle)
-			remTitle := max(0, bodyW-reserved-ansi.StringWidth(baseTitle))
+			remTitle := max(0, bodyW-reserved-safeTermWidth(baseTitle))
 			if meta != "" && remTitle > 5 {
 				leftSeg += m.styles.Muted.Render(truncate(" · "+meta, remTitle))
 			}
@@ -3650,7 +3654,7 @@ func (m *Model) renderMainPane(w, h int) string {
 				if containsRTL(label) {
 					leftSeg += lipgloss.NewStyle().Foreground(th.Bg).Background(th.Bg).Render("ˑ")
 				}
-				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
+				gap := max(1, bodyW-safeTermWidth(leftSeg)-len(dur))
 				leftSeg += bgSpan(strings.Repeat(" ", gap), th.Bg) + m.styles.Muted.Render(dur)
 			}
 			lines = append(lines, bgSpan("  ", th.Bg)+leftSeg)
@@ -4033,7 +4037,7 @@ func (m Model) playerLayout() (string, []xZone, int, int) {
 	if artist != "" && innerW >= 64 {
 		clippedArtist := truncate(artist, min(26, innerW/4))
 		artistSeg = surf(th.Muted, false, clippedArtist) + surfBg(3)
-		artistW = ansi.StringWidth(artistSeg)
+		artistW = safeTermWidth(artistSeg)
 	}
 	barW := max(8, innerW-artistW-len(posStr)-len(durStr)-4)
 	barX0 := 2 + artistW + len(posStr) + 2
@@ -4403,14 +4407,56 @@ func (m *Model) handleMPRISAction(act mpris.Action) tea.Cmd {
 	return nil
 }
 
+// safeTermWidth returns the worst-case terminal column width across both grapheme-cluster
+// terminals (Kitty/Ghostty) and per-codepoint wcwidth terminals (VTE/GNOME Console kgx),
+// preventing Devanagari/Indic Mc marks and Virama conjuncts from overflowing line borders.
+func safeTermWidth(s string) int {
+	w := ansi.StringWidth(s)
+	stripped := ansi.Strip(s)
+	hasIndicOrCombining := false
+	for _, r := range stripped {
+		if r >= 0x0900 && r <= 0x1FFF || unicode.Is(unicode.Mc, r) {
+			hasIndicOrCombining = true
+			break
+		}
+	}
+	if !hasIndicOrCombining {
+		return w
+	}
+	vteW := 0
+	for _, r := range stripped {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		rw := ansi.StringWidth(string(r))
+		if rw < 1 {
+			rw = 1
+		}
+		vteW += rw
+	}
+	if vteW > w {
+		return vteW
+	}
+	return w
+}
+
 func truncate(s string, maxWidth int) string {
 	if maxWidth <= 1 {
 		return ""
 	}
-	if ansi.StringWidth(s) <= maxWidth {
+	if safeTermWidth(s) <= maxWidth {
 		return s
 	}
-	return ansi.Truncate(s, maxWidth, "…")
+	out := ansi.Truncate(s, maxWidth, "…")
+	lim := maxWidth
+	for lim > 1 && safeTermWidth(out) > maxWidth {
+		lim -= max(1, (safeTermWidth(out)-maxWidth+1)/2)
+		if lim < 1 {
+			lim = 1
+		}
+		out = ansi.Truncate(s, lim, "…")
+	}
+	return out
 }
 
 func min(a, b int) int {

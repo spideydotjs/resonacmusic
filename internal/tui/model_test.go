@@ -698,3 +698,38 @@ func TestPlayerOnlyFocusViewAndLyricsSwitch(t *testing.T) {
 		t.Fatalf("expected clicking [v] Full UI to exit Player-Only view")
 	}
 }
+
+func TestDevanagariIndicWidthAndBounds(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	m := NewModel(catalog.NewClient(), &stubPlayer{volume: 80}, Options{})
+	nextM, _ := m.Update(tea.WindowSizeMsg{Width: 148, Height: 27})
+	m = nextM.(Model)
+	m.queue.PlaySingle(catalog.Track{ID: "h1", VideoID: "h1", Kind: "song", Title: "Heer", Artist: "Afusic, AliSoomroMusic", Seconds: 196, Available: true})
+	m.lyrics = catalog.LyricsResult{
+		Source: "Synced",
+		Lines: []catalog.LyricLine{
+			{Start: 0, End: 5000, Text: "रख ले भरम"},
+			{Start: 5000, End: 10000, Text: "मेरी दुनिया ख़त्म तेरे बाद"},
+			{Start: 10000, End: 15000, Text: "मेरा साया तू"},
+			{Start: 15000, End: 20000, Text: "हीर मैं तेरी मेरा रांझा तू"},
+			{Start: 20000, End: 25000, Text: "देर न कर मेरे सर पे है इश्क़ सवार"},
+		},
+	}
+
+	for _, playerOnly := range []bool{false, true} {
+		m.playerOnly = playerOnly
+		m.tab = TabLyrics
+		view := m.View()
+		lines := strings.Split(view, "\n")
+		if len(lines) != 27 {
+			t.Fatalf("playerOnly=%v expected 27 lines, got %d", playerOnly, len(lines))
+		}
+		for i, ln := range lines {
+			if got := safeTermWidth(ln); got > 148 {
+				t.Fatalf("playerOnly=%v line %d safeTermWidth=%d exceeded 148: %q", playerOnly, i, got, ansi.Strip(ln))
+			}
+		}
+	}
+}
