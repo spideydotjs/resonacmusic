@@ -474,19 +474,19 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 	}
 
 	th := Themes[0]
-	// Auto mode in text terminals renders 4x subpixel Octants inside a crisp vector-rounded card (zero jagged corner pixels).
+	// Seam-free GPU half-blocks mode (default in text-only terminals like GNOME Console kgx)
+	// renders edge-to-edge without vertical Cairo seams or hollow border moats.
 	t.Setenv("RESONA_KITTY_ART", "0")
-	t.Setenv("RESONA_ART_GLYPHS", "octant")
-	octLines := renderOctantCard(src, 16, 8, th, th.Bg)
-	if len(octLines) != 8 {
-		t.Fatalf("expected 8 octant art rows, got %d", len(octLines))
+	artLines := renderRoundedArt(src, 14, 7, th, th.Bg)
+	if len(artLines) != 7 {
+		t.Fatalf("expected 7 half-block art rows, got %d", len(artLines))
 	}
-	if !strings.Contains(ansi.Strip(octLines[0]), "╭") || !strings.Contains(ansi.Strip(octLines[len(octLines)-1]), "╰") {
-		t.Fatalf("expected crisp vector rounded card frame around octant album art")
-	}
-	for i, ln := range octLines {
-		if gotW := ansi.StringWidth(ln); gotW != 16 {
-			t.Fatalf("octant art row %d expected display width 16, got %d", i, gotW)
+	for i, ln := range artLines {
+		if gotW := ansi.StringWidth(ln); gotW != 14 {
+			t.Fatalf("art row %d expected display width 14, got %d", i, gotW)
+		}
+		if !strings.Contains(ln, "48;2;") {
+			t.Fatalf("expected TrueColor ANSI pixel art in row %d", i)
 		}
 	}
 
@@ -501,10 +501,11 @@ func TestAlbumArtRenderingAndSettingsToggle(t *testing.T) {
 		}
 	}
 
-	// Classic Pixel Blocks mode still renders half-blocks cleanly.
-	artLines := renderRoundedArt(src, 14, 7, th, th.Bg)
-	if len(artLines) != 7 {
-		t.Fatalf("expected 7 half-block art rows, got %d", len(artLines))
+	// Optional Octants mode (RESONA_ART_GLYPHS=octant) renders cleanly within exact bounds.
+	t.Setenv("RESONA_ART_GLYPHS", "octant")
+	octLines := renderOctantCard(src, 16, 8, th, th.Bg)
+	if len(octLines) != 8 || !strings.Contains(ansi.Strip(octLines[0]), "╭") {
+		t.Fatalf("expected 8 octant art rows inside crisp rounded card")
 	}
 	for i, ln := range artLines {
 		if gotW := ansi.StringWidth(ln); gotW != 14 {

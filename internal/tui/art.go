@@ -215,22 +215,30 @@ func squareCropBounds(img image.Image) image.Rectangle {
 	return image.Rect(x0, y0, x0+side, y0+side)
 }
 
-// sampleSmoothDownscale computes a 4x4 supersampled tent-filtered pixel over the crop rectangle.
+// sampleSmoothDownscale computes a 4x4 Gaussian-weighted supersampled pixel over the crop rectangle.
+// A slightly wider 1.35x kernel softly anti-aliases high-frequency portrait edges when downscaling to terminal cells.
 func sampleSmoothDownscale(img image.Image, crop image.Rectangle, px, py, outW, outH int) rgb {
 	cw := float64(crop.Dx())
 	ch := float64(crop.Dy())
 	cellW := cw / float64(outW)
 	cellH := ch / float64(outH)
+	span := 1.0
+	if cellW > 2.0 || cellH > 2.0 {
+		span = 1.35
+	}
 
-	sx0 := float64(crop.Min.X) + float64(px)*cellW
-	sy0 := float64(crop.Min.Y) + float64(py)*cellH
+	cx := float64(crop.Min.X) + (float64(px)+0.5)*cellW
+	cy := float64(crop.Min.Y) + (float64(py)+0.5)*cellH
+	sx0 := cx - 0.5*cellW*span
+	sy0 := cy - 0.5*cellH*span
 
 	const sub = 4
 	var sr, sg, sb float64
 	var wSum float64
 	for iy := 0; iy < sub; iy++ {
 		fy := (float64(iy) + 0.5) / float64(sub)
-		sy := sy0 + fy*cellH
+		dy := (fy - 0.5) * 2.0
+		sy := sy0 + fy*cellH*span
 		iy0 := int(math.Floor(sy))
 		if iy0 < crop.Min.Y {
 			iy0 = crop.Min.Y
@@ -252,7 +260,12 @@ func sampleSmoothDownscale(img image.Image, crop image.Rectangle, px, py, outW, 
 
 		for ix := 0; ix < sub; ix++ {
 			fx := (float64(ix) + 0.5) / float64(sub)
-			sx := sx0 + fx*cellW
+			dx := (fx - 0.5) * 2.0
+			sx := sx0 + fx*cellW*span
+			wt := 1.0 - 0.35*(dx*dx+dy*dy)*0.5
+			if wt < 0.2 {
+				wt = 0.2
+			}
 			ix0 := int(math.Floor(sx))
 			if ix0 < crop.Min.X {
 				ix0 = crop.Min.X
@@ -286,10 +299,10 @@ func sampleSmoothDownscale(img image.Image, crop image.Rectangle, px, py, outW, 
 				bot := float64(c>>8)*(1-tx) + float64(d>>8)*tx
 				return top*(1-ty) + bot*ty
 			}
-			sr += bilerp(r00, r10, r01, r11)
-			sg += bilerp(g00, g10, g01, g11)
-			sb += bilerp(b00, b10, b01, b11)
-			wSum++
+			sr += bilerp(r00, r10, r01, r11) * wt
+			sg += bilerp(g00, g10, g01, g11) * wt
+			sb += bilerp(b00, b10, b01, b11) * wt
+			wSum += wt
 		}
 	}
 	return rgb{r: sr / wSum, g: sg / wSum, b: sb / wSum}
@@ -393,8 +406,7 @@ func encodePixelLines(pixels []rgb, alphas []float64, cols, rows int, bg rgb) []
 func applyRoundedMask(srcPixels []rgb, pxW, pxH int, th Theme, bg rgb) ([]rgb, []float64) {
 	halfW := float64(pxW) / 2.0
 	halfH := float64(pxH) / 2.0
-	radius := math.Min(float64(min(pxW, pxH))*0.23, 5.2)
-	borderCol := parseHexColor(th.Border)
+	radius := math.Min(float64(min(pxW, pxH))*0.10, 1.45)
 
 	pixels := make([]rgb, pxW*pxH)
 	alphas := make([]float64, pxW*pxH)
@@ -403,7 +415,7 @@ func applyRoundedMask(srcPixels []rgb, pxW, pxH int, th Theme, bg rgb) ([]rgb, [
 			src := srcPixels[py*pxW+px]
 			cx := float64(px) + 0.5 - halfW
 			cy := float64(py) + 0.5 - halfH
-			d := sdRoundedBox(cx, cy, halfW-0.15, halfH-0.15, radius)
+			d := sdRoundedBox(cx, cy, halfW-0.1, halfH-0.1, radius)
 			alpha := (0.55 - d) / 1.10
 			if alpha < 0 {
 				alpha = 0
@@ -411,10 +423,6 @@ func applyRoundedMask(srcPixels []rgb, pxW, pxH int, th Theme, bg rgb) ([]rgb, [
 				alpha = 1
 			}
 			alpha = alpha * alpha * (3 - 2*alpha)
-			if alpha > 0.04 && d > -0.95 {
-				rim := math.Max(0, 1.0-math.Abs(d+0.30)/0.65)
-				src = blendGamma(borderCol, src, 0.28*rim)
-			}
 			alphas[py*pxW+px] = alpha
 			pixels[py*pxW+px] = blendGamma(src, bg, alpha)
 		}
@@ -765,7 +773,7 @@ func renderKittyArtPNG(img image.Image, cols, rows int, th Theme, bgColor lipglo
 			more = 0
 		}
 		if off == 0 {
-			fmt.Fprintf(&esc, "\x1b_Ga=T,f=100,c=%d,r=%d,C=1,q=2,m=%d;%s\x1b\\", cols, rows, more, b64[off:end])
+			fmt.Fprintf(&esc, "\x1b_Ga=T,f=100,i=77,c=%d,r=%d,C=1,q=2,m=%d;%s\x1b\\", cols, rows, more, b64[off:end])
 		} else {
 			fmt.Fprintf(&esc, "\x1b_Gm=%d;%s\x1b\\", more, b64[off:end])
 		}
@@ -773,6 +781,8 @@ func renderKittyArtPNG(img image.Image, cols, rows int, th Theme, bgColor lipglo
 	out[0] = esc.String() + out[0]
 	return out
 }
+
+const kittyDeleteArtEscape = "\x1b_Ga=d,d=i,i=77,q=2\x1b\\"
 
 type artLoadedMsg struct {
 	Token   uint64
@@ -911,7 +921,11 @@ func (s *artStore) Render(trackID string, mode ArtMode, cols, rows int, th Theme
 		if supportsKittyGraphics() && s != nil && s.Image(trackID) != nil {
 			effective = ArtMode("kitty")
 		} else if s != nil && s.Image(trackID) != nil {
-			effective = ArtMode("octant")
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("RESONA_ART_GLYPHS")), "octant") && supportsOctants() {
+				effective = ArtMode("octant")
+			} else {
+				effective = ArtBlocks
+			}
 		} else {
 			effective = ArtSmooth
 		}

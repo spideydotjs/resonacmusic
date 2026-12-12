@@ -2591,15 +2591,26 @@ func (m Model) View() string {
 			}
 		}
 		help := strings.Join(lines, "\n")
-		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.styles.HelpBox.Render(help), lipgloss.WithWhitespaceBackground(th.Bg))
+		out := lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.styles.HelpBox.Render(help), lipgloss.WithWhitespaceBackground(th.Bg))
+		if supportsKittyGraphics() {
+			return kittyDeleteArtEscape + out
+		}
+		return out
 	}
 
 	if m.showSettings {
-		return m.renderSettingsView()
+		out := m.renderSettingsView()
+		if supportsKittyGraphics() {
+			return kittyDeleteArtEscape + out
+		}
+		return out
 	}
 
 	if m.playerOnly {
 		s, _, _, _, _, _ := m.playerOnlyLayout()
+		if supportsKittyGraphics() && !strings.Contains(s, "\x1b_Ga=T") {
+			return kittyDeleteArtEscape + s
+		}
 		return s
 	}
 
@@ -2656,7 +2667,11 @@ func (m Model) View() string {
 	if footerBar != "" {
 		parts = append(parts, footerBar)
 	}
-	return strings.Join(parts, "\n")
+	out := strings.Join(parts, "\n")
+	if supportsKittyGraphics() && !strings.Contains(out, "\x1b_Ga=T") {
+		return kittyDeleteArtEscape + out
+	}
+	return out
 }
 
 func (m Model) renderSettingsView() string {
