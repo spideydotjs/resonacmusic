@@ -1,0 +1,12 @@
+Resonic (`resonac`)
+Author: Firoj (@spideydotjs) <sonusid1325@gmail.com>
+GitHub: https://github.com/spideydotjs
+
+Resonic (`resonac`) uses the following open-source libraries and runtime tools:
+
+- Charmbracelet Bubble Tea, Bubbles, Lip Gloss, and x/ansi (MIT)
+- godbus/dbus v5 (BSD-2-Clause)
+- mpv (GPL-2.0-or-later / LGPL-2.1-or-later runtime dependency)
+- ytmusicapi (MIT) and yt-dlp (Unlicense)
+
+Resonic is independent of Google and YouTube.

@@ -1,0 +1,24 @@
+# Build outputs & local Python runtime
+/build/
+/runtime/
+**/__pycache__/
+*.py[cod]
+
+# Local state & editor files
+*.log
+*.user
+*.swp
+*.swo
+*~
+.env
+.env.*
+cookies*
+credentials*
+secrets*
+library.json
+settings.json
+.DS_Store
+.agents/
+.codex/
+.idea/
+.vscode/

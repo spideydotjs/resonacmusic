@@ -1,0 +1,2435 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/progress"
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"resonac/internal/catalog"
+	"resonac/internal/mpris"
+	"resonac/internal/player"
+	"resonac/internal/queue"
+)
+
+type Tab int
+
+const (
+	TabHome Tab = iota
+	TabSearch
+	TabLibrary
+	TabLyrics
+	TabQueue
+)
+
+type LibTab int
+
+const (
+	LibFavorites LibTab = iota
+	LibHistory
+	LibPlaylists
+	LibLocal
+)
+
+var searchFilters = []string{"songs", "albums", "artists", "playlists", "videos"}
+
+type listRow struct {
+	Header bool
+	Label  string
+	Track  catalog.Track
+	Index  int
+}
+
+type navSnapshot struct {
+	Title string
+	Items []catalog.Track
+	Cursor int
+	Kind  string
+}
+
+// Async tea.Msg types
+type homeLoadedMsg struct {
+	Sections []catalog.Section
+	Err      error
+}
+
+type searchLoadedMsg struct {
+	Query  string
+	Filter string
+	Items  []catalog.Track
+	Err    error
+}
+
+type collectionLoadedMsg struct {
+	Title string
+	Items []catalog.Track
+	Err   error
+	Push  bool
+}
+
+type streamReadyMsg struct {
+	Token  uint64
+	Track  catalog.Track
+	Stream catalog.StreamResult
+	Err    error
+}
+
+type radioLoadedMsg struct {
+	Token   uint64
+	SeedID  string
+	Items   []catalog.Track
+	Advance bool
+	Manual  bool
+	Err     error
+}
+
+type lyricsLoadedMsg struct {
+	Token  uint64
+	Result catalog.LyricsResult
+	Err    error
+}
+
+type tickMsg time.Time
+
+type MPRISActionMsg struct {
+	Action mpris.Action
+}
+
+type Model struct {
+	client *catalog.Client
+	player player.Player
+	mpris  *mpris.Service
+	queue  *queue.Queue
+	lib    catalog.LibraryData
+	styles Styles
+
+	width  int
+	height int
+
+	tab        Tab
+	libTab     LibTab
+	focusQueue bool
+	showHelp   bool
+
+	searchInput  textinput.Model
+	searchFilter int
+	spinner      spinner.Model
+	progress     progress.Model
+	lyricsView   viewport.Model
+
+	homeSections []catalog.Section
+	searchItems  []catalog.Track
+	searchQuery  string
+
+	collectionTitle string
+	collectionItems []catalog.Track
+	inCollection    bool
+	navStack        []navSnapshot
+
+	cursor      int
+	scroll      int
+	queueCursor int
+	queueScroll int
+
+	autoplay     bool
+	shuffle      bool
+	repeat       queue.RepeatMode
+	volume       float64
+	muted        bool
+	prevVolume   float64
+	quality        string
+	loadingCount   int
+	resolving      bool
+	bufferedToken  uint64
+	status         player.Status
+
+	autoplayToken   uint64
+	autoplayAdvance bool
+	lyrics          catalog.LyricsResult
+	lyricsToken     uint64
+	lyricsFollow    bool
+	lyricsScroll    int
+
+	toastText string
+	toastErr  bool
+	toastTill time.Time
+
+	initialTab   Tab
+	initialQuery string
+}
+
+type Options struct {
+	InitialTab   Tab
+	InitialQuery string
+	Quality      string
+	MPRIS        *mpris.Service
+}
+
+func NewModel(client *catalog.Client, ply player.Player, opts Options) Model {
+	ti := textinput.New()
+	ti.Placeholder = "Search songs, albums, artists, playlists, or paste YouTube URL..."
+	ti.CharLimit = 256
+	ti.Prompt = "> "
+	ti.Width = 60
+
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+	sp.Style = lipgloss.NewStyle().Foreground(colorAccent)
+
+	pr := progress.New(
+		progress.WithSolidFill(string(colorAccent)),
+		progress.WithoutPercentage(),
+	)
+	pr.Full = '━'
+	pr.Empty = '─'
+	pr.EmptyColor = string(colorBorder)
+
+	vp := viewport.New(60, 12)
+
+	q := queue.New()
+	lib := catalog.LoadLibrary()
+
+	quality := opts.Quality
+	if quality == "" {
+		quality = "standard"
+	}
+
+	m := Model{
+		client:       client,
+		player:       ply,
+		mpris:        opts.MPRIS,
+		queue:        q,
+		lib:          lib,
+		styles:       NewStyles(),
+		tab:          opts.InitialTab,
+		initialTab:   opts.InitialTab,
+		initialQuery: strings.TrimSpace(opts.InitialQuery),
+		searchInput:  ti,
+		spinner:      sp,
+		progress:     pr,
+		lyricsView:   vp,
+		autoplay:     true,
+		lyricsFollow: true,
+		volume:       80,
+		prevVolume:   80,
+		quality:      quality,
+		width:        110,
+		height:       34,
+	}
+	if m.initialQuery != "" {
+		m.tab = TabSearch
+		m.searchInput.SetValue(m.initialQuery)
+		m.searchQuery = m.initialQuery
+	}
+	m.syncLayoutDimensions()
+	return m
+}
+
+func (m Model) Init() tea.Cmd {
+	cmds := []tea.Cmd{m.spinner.Tick, tickCmd()}
+	if m.initialQuery != "" {
+		m.loadingCount++
+		cmds = append(cmds, m.cmdSearch(m.initialQuery, searchFilters[m.searchFilter]))
+	} else {
+		m.loadingCount++
+		cmds = append(cmds, m.cmdHome())
+	}
+	return tea.Batch(cmds...)
+}
+
+func tickCmd() tea.Cmd {
+	return tea.Tick(250*time.Millisecond, func(t time.Time) tea.Msg {
+		return tickMsg(t)
+	})
+}
+
+func (m *Model) setToast(msg string, isErr bool) {
+	m.toastText = msg
+	m.toastErr = isErr
+	m.toastTill = time.Now().Add(4 * time.Second)
+}
+
+func (m *Model) wideLayout() bool {
+	return m.width >= 96
+}
+
+func (m *Model) syncLayoutDimensions() {
+	innerW := max(16, m.width-8)
+	m.searchInput.Width = innerW
+	m.lyricsView.Width = max(24, m.mainPaneInnerWidth())
+	m.lyricsView.Height = max(4, m.paneInnerHeight()-1)
+	m.progress.Width = max(12, m.width-20)
+}
+
+func (m *Model) mainRows() []listRow {
+	switch m.tab {
+	case TabHome:
+		if m.inCollection {
+			return trackRows(m.collectionItems, false)
+		}
+		var rows []listRow
+		for _, sec := range m.homeSections {
+			if len(sec.Items) == 0 {
+				continue
+			}
+			rows = append(rows, listRow{Header: true, Label: sec.Title})
+			for _, item := range sec.Items {
+				rows = append(rows, listRow{Track: item})
+			}
+		}
+		return rows
+	case TabSearch:
+		if m.inCollection {
+			return trackRows(m.collectionItems, false)
+		}
+		return trackRows(m.searchItems, false)
+	case TabLibrary:
+		if m.inCollection {
+			return trackRows(m.collectionItems, false)
+		}
+		switch m.libTab {
+		case LibFavorites:
+			return trackRows(m.lib.Favorites, false)
+		case LibHistory:
+			return trackRows(m.lib.History, false)
+		case LibPlaylists:
+			rows := make([]listRow, 0, len(m.lib.Playlists))
+			for _, p := range m.lib.Playlists {
+				rows = append(rows, listRow{
+					Track: catalog.Track{
+						ID:     p.ID,
+						Kind:   "local-playlist",
+						Title:  p.Title,
+						Artist: fmt.Sprintf("%d tracks", len(p.Tracks)),
+					},
+				})
+			}
+			return rows
+		case LibLocal:
+			return trackRows(m.lib.LocalTracks, false)
+		}
+	}
+	return nil
+}
+
+func trackRows(items []catalog.Track, numbered bool) []listRow {
+	rows := make([]listRow, 0, len(items))
+	for i, it := range items {
+		rows = append(rows, listRow{Track: it, Index: i})
+	}
+	_ = numbered
+	return rows
+}
+
+func (m *Model) clampMainCursor() {
+	rows := m.mainRows()
+	if len(rows) == 0 {
+		m.cursor = 0
+		m.scroll = 0
+		return
+	}
+	if m.cursor >= len(rows) {
+		m.cursor = len(rows) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	if rows[m.cursor].Header {
+		for i := m.cursor; i < len(rows); i++ {
+			if !rows[i].Header {
+				m.cursor = i
+				return
+			}
+		}
+		for i := m.cursor; i >= 0; i-- {
+			if !rows[i].Header {
+				m.cursor = i
+				return
+			}
+		}
+	}
+}
+
+func (m *Model) moveMainCursor(delta int) {
+	rows := m.mainRows()
+	if len(rows) == 0 {
+		return
+	}
+	pos := m.cursor
+	step := 1
+	if delta < 0 {
+		step = -1
+		delta = -delta
+	}
+	for moved := 0; moved < delta; {
+		next := pos + step
+		if next < 0 || next >= len(rows) {
+			break
+		}
+		pos = next
+		if !rows[pos].Header {
+			moved++
+		}
+	}
+	if !rows[pos].Header {
+		m.cursor = pos
+	}
+}
+
+func (m *Model) selectedMainItem() (catalog.Track, int, []catalog.Track, bool) {
+	rows := m.mainRows()
+	if m.cursor < 0 || m.cursor >= len(rows) || rows[m.cursor].Header {
+		return catalog.Track{}, -1, nil, false
+	}
+	selected := rows[m.cursor].Track
+	var list []catalog.Track
+	selectedIdx := -1
+	for i, r := range rows {
+		if r.Header {
+			continue
+		}
+		if i == m.cursor {
+			selectedIdx = len(list)
+		}
+		list = append(list, r.Track)
+	}
+	return selected, selectedIdx, list, true
+}
+
+func (m *Model) isSearchView() bool {
+	return m.tab == TabSearch && !m.inCollection
+}
+
+func (m *Model) isLiked(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, f := range m.lib.Favorites {
+		if f.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) toggleLike(t catalog.Track) {
+	if t.ID == "" {
+		return
+	}
+	for i, f := range m.lib.Favorites {
+		if f.ID == t.ID {
+			m.lib.Favorites = append(m.lib.Favorites[:i], m.lib.Favorites[i+1:]...)
+			_ = catalog.SaveLibrary(m.lib)
+			m.setToast("Removed from liked songs", false)
+			return
+		}
+	}
+	m.lib.Favorites = append([]catalog.Track{t}, m.lib.Favorites...)
+	_ = catalog.SaveLibrary(m.lib)
+	m.setToast("Added to liked songs", false)
+}
+
+func (m *Model) recordHistory(t catalog.Track) {
+	if t.ID == "" {
+		return
+	}
+	filtered := make([]catalog.Track, 0, len(m.lib.History)+1)
+	filtered = append(filtered, t)
+	for _, old := range m.lib.History {
+		if old.ID != t.ID {
+			filtered = append(filtered, old)
+		}
+		if len(filtered) >= 200 {
+			break
+		}
+	}
+	m.lib.History = filtered
+	_ = catalog.SaveLibrary(m.lib)
+}
+
+func (m *Model) activateTrack(item catalog.Track, idx int, list []catalog.Track) tea.Cmd {
+	if item.Kind == "local-playlist" {
+		for _, p := range m.lib.Playlists {
+			if p.ID == item.ID {
+				m.navStack = append(m.navStack, navSnapshot{
+					Title:  m.collectionTitle,
+					Items:  m.collectionItems,
+					Cursor: m.cursor,
+				})
+				m.inCollection = true
+				m.collectionTitle = p.Title
+				m.collectionItems = p.Tracks
+				m.cursor = 0
+				m.scroll = 0
+				return nil
+			}
+		}
+		return nil
+	}
+	if !item.Playable() {
+		m.loadingCount++
+		switch item.Kind {
+		case "album":
+			return m.cmdOpenAlbum(item)
+		case "artist":
+			return m.cmdOpenArtist(item)
+		default:
+			return m.cmdOpenPlaylist(item)
+		}
+	}
+
+	// Search results are independent hits; play ONLY the chosen track so
+	// recommendations fill Up Next instead of unrelated search matches.
+	if m.isSearchView() || m.tab == TabHome && !m.inCollection {
+		if !m.queue.PlaySingle(item) {
+			return nil
+		}
+	} else {
+		if !m.queue.PlayCollection(list, idx) {
+			return nil
+		}
+	}
+	return m.startCurrentPlayback()
+}
+
+func (m *Model) startCurrentPlayback() tea.Cmd {
+	cur, ok := m.queue.Current()
+	if !ok {
+		return nil
+	}
+	m.resolving = true
+	m.bufferedToken = 0
+	m.autoplayAdvance = false
+	m.lyrics = catalog.LyricsResult{}
+	m.lyricsToken = m.queue.Token
+	m.lyricsFollow = true
+	m.lyricsScroll = 0
+	m.recordHistory(cur)
+	if m.player != nil {
+		_ = m.player.SetMediaTitle(formatMediaTitle(cur))
+	}
+	m.syncMPRIS()
+
+	cmds := []tea.Cmd{m.cmdResolveAndPlay(m.queue.Token, cur)}
+	if cur.VideoID != "" {
+		cmds = append(cmds, m.cmdFetchLyrics(m.queue.Token, cur))
+	}
+	if cmd := m.maybePrefetchAutoplay(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) maybePrefetchAutoplay() tea.Cmd {
+	if !m.queue.NeedsPrefetch(m.autoplay, m.repeat) {
+		return nil
+	}
+	if m.autoplayToken == m.queue.Token {
+		return nil
+	}
+	cur, ok := m.queue.Current()
+	if !ok {
+		return nil
+	}
+	m.autoplayToken = m.queue.Token
+	m.loadingCount++
+	return m.cmdRadio(m.queue.Token, cur, false, false)
+}
+
+func (m *Model) advanceNext() tea.Cmd {
+	if advanced, replay := m.queue.Next(m.shuffle, m.repeat); advanced {
+		if replay {
+			return m.startCurrentPlayback()
+		}
+		return m.startCurrentPlayback()
+	}
+	if m.autoplay {
+		cur, ok := m.queue.Current()
+		if ok && cur.VideoID != "" {
+			if m.autoplayToken == m.queue.Token && m.loadingCount > 0 {
+				m.autoplayAdvance = true
+				m.resolving = true
+				return nil
+			}
+			m.autoplayToken = m.queue.Token
+			m.autoplayAdvance = true
+			m.resolving = true
+			m.loadingCount++
+			return m.cmdRadio(m.queue.Token, cur, true, false)
+		}
+	}
+	if m.player != nil {
+		_ = m.player.SetPaused(true)
+	}
+	return nil
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		if !m.wideLayout() && m.focusQueue {
+			m.tab = TabQueue
+			m.focusQueue = false
+		} else if m.wideLayout() && m.tab == TabQueue {
+			m.tab = TabHome
+			m.focusQueue = true
+		}
+		m.syncLayoutDimensions()
+		m.refreshLyricsViewport()
+
+	case tea.MouseMsg:
+		if msg.Action == tea.MouseActionPress {
+			switch msg.Button {
+			case tea.MouseButtonWheelUp:
+				if m.tab == TabLyrics {
+					m.scrollLyrics(-2)
+				} else if m.focusQueue || m.tab == TabQueue {
+					if m.queueCursor > 0 {
+						m.queueCursor--
+					}
+				} else {
+					m.moveMainCursor(-1)
+				}
+			case tea.MouseButtonWheelDown:
+				if m.tab == TabLyrics {
+					m.scrollLyrics(2)
+				} else if m.focusQueue || m.tab == TabQueue {
+					if m.queueCursor+1 < m.queue.Len() {
+						m.queueCursor++
+					}
+				} else {
+					m.moveMainCursor(1)
+				}
+			}
+		}
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		cmds = append(cmds, cmd)
+
+	case tickMsg:
+		if m.toastText != "" && time.Now().After(m.toastTill) {
+			m.toastText = ""
+		}
+		if m.player != nil && m.queue.Len() > 0 {
+			if st, err := m.player.Status(); err == nil {
+				m.status = st
+				if st.LastError != "" && !m.resolving {
+					if cur, ok := m.queue.Current(); ok && cur.VideoID != "" && m.bufferedToken != m.queue.Token {
+						m.bufferedToken = m.queue.Token
+						m.resolving = true
+						m.setToast("Retrying playback via local buffer...", false)
+						cmds = append(cmds, m.cmdBufferAndPlay(m.queue.Token, cur))
+					} else {
+						m.setToast("Audio error: "+st.LastError, true)
+					}
+				} else if st.EOF && !m.resolving {
+					if cmd := m.advanceNext(); cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+				}
+				if m.tab == TabLyrics {
+					m.refreshLyricsViewport()
+				}
+			}
+		}
+		cmds = append(cmds, tickCmd())
+
+	case homeLoadedMsg:
+		m.loadingCount = max(0, m.loadingCount-1)
+		if msg.Err != nil {
+			m.setToast(msg.Err.Error(), true)
+		} else {
+			m.homeSections = msg.Sections
+			m.clampMainCursor()
+		}
+
+	case searchLoadedMsg:
+		m.loadingCount = max(0, m.loadingCount-1)
+		if msg.Err != nil {
+			m.setToast(msg.Err.Error(), true)
+		} else {
+			m.searchQuery = msg.Query
+			m.searchItems = msg.Items
+			m.inCollection = false
+			m.cursor = 0
+			m.scroll = 0
+		}
+
+	case collectionLoadedMsg:
+		m.loadingCount = max(0, m.loadingCount-1)
+		if msg.Err != nil {
+			m.setToast(msg.Err.Error(), true)
+		} else {
+			if msg.Push {
+				m.navStack = append(m.navStack, navSnapshot{
+					Title:  m.collectionTitle,
+					Items:  m.collectionItems,
+					Cursor: m.cursor,
+				})
+			}
+			m.inCollection = true
+			m.collectionTitle = msg.Title
+			m.collectionItems = msg.Items
+			m.cursor = 0
+			m.scroll = 0
+		}
+
+	case streamReadyMsg:
+		if msg.Token != m.queue.Token {
+			break
+		}
+		if msg.Err != nil {
+			if msg.Track.VideoID != "" && m.bufferedToken != m.queue.Token {
+				m.bufferedToken = m.queue.Token
+				m.resolving = true
+				m.setToast("Retrying playback via local buffer...", false)
+				cmds = append(cmds, m.cmdBufferAndPlay(m.queue.Token, msg.Track))
+				break
+			}
+			m.resolving = false
+			m.setToast("Playback failed: "+msg.Err.Error(), true)
+			break
+		}
+		if m.player != nil {
+			_ = m.player.SetMediaTitle(formatMediaTitle(msg.Track))
+			var err error
+			if msg.Stream.File != "" {
+				err = m.player.LoadFile(msg.Stream.File)
+			} else {
+				err = m.player.LoadURL(msg.Stream.URL, msg.Stream.Headers)
+			}
+			if err != nil {
+				if msg.Stream.File == "" && msg.Track.VideoID != "" && m.bufferedToken != m.queue.Token {
+					m.bufferedToken = m.queue.Token
+					m.resolving = true
+					m.setToast("Retrying playback via local buffer...", false)
+					cmds = append(cmds, m.cmdBufferAndPlay(m.queue.Token, msg.Track))
+					break
+				}
+				m.resolving = false
+				m.setToast("Audio error: "+err.Error(), true)
+				break
+			}
+		}
+		m.resolving = false
+
+	case radioLoadedMsg:
+		m.loadingCount = max(0, m.loadingCount-1)
+		if msg.Token != m.queue.Token {
+			break
+		}
+		advance := msg.Advance || m.autoplayAdvance
+		m.autoplayAdvance = false
+		if msg.Err != nil {
+			if advance || msg.Manual {
+				m.resolving = false
+				m.setToast("Radio failed: "+msg.Err.Error(), true)
+			}
+			break
+		}
+		added := m.queue.AppendAutoplay(msg.Items)
+		if msg.Manual && added > 0 {
+			m.setToast(fmt.Sprintf("Radio started (%d tracks)", added), false)
+		}
+		if advance {
+			m.resolving = false
+			if advanced, _ := m.queue.Next(false, queue.RepeatOff); advanced {
+				cmds = append(cmds, m.startCurrentPlayback())
+			} else if m.player != nil {
+				_ = m.player.SetPaused(true)
+			}
+		}
+
+	case lyricsLoadedMsg:
+		if msg.Token == m.lyricsToken && msg.Err == nil {
+			m.lyrics = msg.Result
+			m.refreshLyricsViewport()
+		}
+
+	case MPRISActionMsg:
+		if cmd := m.handleMPRISAction(msg.Action); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case tea.KeyMsg:
+		cmd := m.handleKey(msg)
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+
+	m.syncLayoutDimensions()
+	m.syncMPRIS()
+	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
+	key := msg.String()
+	if key == "ctrl+c" {
+		return tea.Quit
+	}
+
+	if m.showHelp {
+		if key == "?" || key == "esc" || key == "q" {
+			m.showHelp = false
+		}
+		return nil
+	}
+
+	// Search text input focus handling
+	if m.searchInput.Focused() {
+		switch key {
+		case "esc":
+			m.searchInput.Blur()
+			return nil
+		case "enter":
+			q := strings.TrimSpace(m.searchInput.Value())
+			m.searchInput.Blur()
+			if q == "" {
+				return nil
+			}
+			m.tab = TabSearch
+			m.focusQueue = false
+			m.loadingCount++
+			if strings.HasPrefix(q, "https://") || strings.HasPrefix(q, "http://") {
+				return m.cmdOpenLink(q)
+			}
+			return m.cmdSearch(q, searchFilters[m.searchFilter])
+		case "tab":
+			m.searchFilter = (m.searchFilter + 1) % len(searchFilters)
+			if q := strings.TrimSpace(m.searchInput.Value()); q != "" {
+				m.loadingCount++
+				return m.cmdSearch(q, searchFilters[m.searchFilter])
+			}
+			return nil
+		default:
+			var cmd tea.Cmd
+			m.searchInput, cmd = m.searchInput.Update(msg)
+			return cmd
+		}
+	}
+
+	switch key {
+	case "q":
+		return tea.Quit
+	case "?":
+		m.showHelp = true
+		return nil
+	case "/":
+		m.tab = TabSearch
+		m.focusQueue = false
+		m.inCollection = false
+		m.searchInput.Focus()
+		return textinput.Blink
+	case "1":
+		m.tab = TabHome
+		m.focusQueue = false
+		m.clampMainCursor()
+		if len(m.homeSections) == 0 {
+			m.loadingCount++
+			return m.cmdHome()
+		}
+		return nil
+	case "2":
+		m.tab = TabSearch
+		m.focusQueue = false
+		m.clampMainCursor()
+		if m.searchInput.Value() == "" {
+			m.searchInput.Focus()
+			return textinput.Blink
+		}
+		return nil
+	case "3":
+		m.tab = TabLibrary
+		m.focusQueue = false
+		m.inCollection = false
+		m.clampMainCursor()
+		return nil
+	case "4":
+		m.tab = TabLyrics
+		m.focusQueue = false
+		m.refreshLyricsViewport()
+		return nil
+	case "5":
+		if m.wideLayout() {
+			m.focusQueue = !m.focusQueue
+		} else {
+			m.tab = TabQueue
+			m.focusQueue = true
+		}
+		return nil
+	case "tab":
+		if m.wideLayout() {
+			m.focusQueue = !m.focusQueue
+			return nil
+		}
+		m.tab = (m.tab + 1) % 5
+		m.focusQueue = m.tab == TabQueue
+		return nil
+	case "f":
+		if m.tab == TabSearch && !m.inCollection {
+			m.searchFilter = (m.searchFilter + 1) % len(searchFilters)
+			if q := strings.TrimSpace(m.searchQuery); q != "" {
+				m.loadingCount++
+				return m.cmdSearch(q, searchFilters[m.searchFilter])
+			}
+		}
+		return nil
+	case "[":
+		if m.tab == TabLibrary && !m.inCollection {
+			m.libTab = (m.libTab + 3) % 4
+			m.cursor = 0
+			m.scroll = 0
+		}
+		return nil
+	case "]":
+		if m.tab == TabLibrary && !m.inCollection {
+			m.libTab = (m.libTab + 1) % 4
+			m.cursor = 0
+			m.scroll = 0
+		}
+		return nil
+	case "esc", "backspace":
+		if m.inCollection {
+			if len(m.navStack) > 0 {
+				top := m.navStack[len(m.navStack)-1]
+				m.navStack = m.navStack[:len(m.navStack)-1]
+				m.collectionTitle = top.Title
+				m.collectionItems = top.Items
+				m.cursor = top.Cursor
+				if len(top.Items) == 0 {
+					m.inCollection = false
+				}
+			} else {
+				m.inCollection = false
+				m.cursor = 0
+			}
+			m.clampMainCursor()
+			return nil
+		}
+	case " ":
+		if m.player != nil && m.queue.Len() > 0 {
+			_ = m.player.TogglePause()
+		}
+		return nil
+	case "n":
+		return m.advanceNext()
+	case "p":
+		seekStart, moved := m.queue.Previous(m.status.Position)
+		if seekStart && m.player != nil {
+			_ = m.player.SeekTo(0)
+			m.status.Position = 0
+			m.mpris.EmitSeeked(0)
+		} else if moved {
+			return m.startCurrentPlayback()
+		}
+		return nil
+	case "left", ",":
+		if m.player != nil {
+			_ = m.player.Seek(-5)
+			pos := maxF(0, m.status.Position-5)
+			m.status.Position = pos
+			m.mpris.EmitSeeked(pos)
+		}
+		return nil
+	case "right", ".":
+		if m.player != nil {
+			_ = m.player.Seek(5)
+			pos := m.status.Position + 5
+			if m.status.Duration > 0 && pos > m.status.Duration {
+				pos = m.status.Duration
+			}
+			m.status.Position = pos
+			m.mpris.EmitSeeked(pos)
+		}
+		return nil
+	case "+", "=":
+		m.muted = false
+		m.volume = minF(100, m.volume+5)
+		if m.player != nil {
+			_ = m.player.SetVolume(m.volume)
+		}
+		return nil
+	case "-", "_":
+		m.muted = false
+		m.volume = maxF(0, m.volume-5)
+		if m.player != nil {
+			_ = m.player.SetVolume(m.volume)
+		}
+		return nil
+	case "m":
+		if m.muted {
+			m.muted = false
+			m.volume = m.prevVolume
+		} else {
+			m.muted = true
+			m.prevVolume = m.volume
+			m.volume = 0
+		}
+		if m.player != nil {
+			_ = m.player.SetVolume(m.volume)
+		}
+		return nil
+	case "a":
+		m.autoplay = !m.autoplay
+		if !m.autoplay {
+			m.autoplayAdvance = false
+			m.autoplayToken = 0
+			m.queue.TrimAutoplay()
+			m.setToast("Autoplay off", false)
+			return nil
+		}
+		m.setToast("Autoplay on", false)
+		return m.maybePrefetchAutoplay()
+	case "s":
+		m.shuffle = !m.shuffle
+		m.setToast(fmt.Sprintf("Shuffle %s", map[bool]string{true: "on", false: "off"}[m.shuffle]), false)
+		return nil
+	case "r":
+		m.repeat = (m.repeat + 1) % 3
+		m.setToast("Repeat: "+m.repeat.String(), false)
+		return m.maybePrefetchAutoplay()
+	}
+
+	// Queue-focused navigation & actions
+	if m.focusQueue || m.tab == TabQueue {
+		switch key {
+		case "up", "k":
+			if m.queueCursor > 0 {
+				m.queueCursor--
+			}
+		case "down", "j":
+			if m.queueCursor+1 < m.queue.Len() {
+				m.queueCursor++
+			}
+		case "enter":
+			if m.queue.PlayAt(m.queueCursor) {
+				return m.startCurrentPlayback()
+			}
+		case "d", "delete":
+			if m.queueCursor >= 0 && m.queueCursor < m.queue.Len() {
+				removedCur := m.queue.Remove(m.queueCursor)
+				if m.queueCursor >= m.queue.Len() && m.queueCursor > 0 {
+					m.queueCursor--
+				}
+				if removedCur {
+					if m.queue.Len() == 0 {
+						if m.player != nil {
+							_ = m.player.Stop()
+						}
+					} else {
+						return m.startCurrentPlayback()
+					}
+				}
+				return m.maybePrefetchAutoplay()
+			}
+		case "K":
+			if m.queue.Move(m.queueCursor, m.queueCursor-1) {
+				m.queueCursor--
+			}
+		case "J":
+			if m.queue.Move(m.queueCursor, m.queueCursor+1) {
+				m.queueCursor++
+			}
+		case "c":
+			m.queue.Clear()
+			m.queueCursor = 0
+			if m.player != nil {
+				_ = m.player.Stop()
+			}
+			m.setToast("Queue cleared", false)
+		}
+		return nil
+	}
+
+	// Lyrics viewport scroll
+	if m.tab == TabLyrics {
+		switch key {
+		case "up", "k":
+			m.scrollLyrics(-1)
+		case "down", "j":
+			m.scrollLyrics(1)
+		case "pgup":
+			m.scrollLyrics(-8)
+		case "pgdown":
+			m.scrollLyrics(8)
+		case "c", "enter":
+			m.lyricsFollow = true
+			m.setToast("Lyrics auto-follow on", false)
+		}
+		return nil
+	}
+
+	// Main list navigation & actions
+	switch key {
+	case "up", "k":
+		m.moveMainCursor(-1)
+	case "down", "j":
+		m.moveMainCursor(1)
+	case "pgup":
+		m.moveMainCursor(-8)
+	case "pgdown":
+		m.moveMainCursor(8)
+	case "enter":
+		if item, idx, list, ok := m.selectedMainItem(); ok {
+			return m.activateTrack(item, idx, list)
+		}
+	case "e":
+		if item, _, _, ok := m.selectedMainItem(); ok && item.Playable() {
+			if m.queue.Enqueue(item, false) {
+				m.setToast("Added to queue: "+item.Title, false)
+				if m.queue.Len() == 1 {
+					return m.startCurrentPlayback()
+				}
+			}
+		}
+	case "N":
+		if item, _, _, ok := m.selectedMainItem(); ok && item.Playable() {
+			if m.queue.Enqueue(item, true) {
+				m.setToast("Playing next: "+item.Title, false)
+				if m.queue.Len() == 1 {
+					return m.startCurrentPlayback()
+				}
+			}
+		}
+	case "R":
+		target, _, _, ok := m.selectedMainItem()
+		if !ok || !target.Playable() {
+			target, ok = m.queue.Current()
+		}
+		if ok && target.VideoID != "" {
+			if m.queue.PlaySingle(target) {
+				m.autoplayToken = m.queue.Token
+				m.loadingCount++
+				return tea.Batch(m.startCurrentPlayback(), m.cmdRadio(m.queue.Token, target, false, true))
+			}
+		}
+	case "L":
+		if item, _, _, ok := m.selectedMainItem(); ok && item.Playable() {
+			m.toggleLike(item)
+		} else if cur, ok := m.queue.Current(); ok {
+			m.toggleLike(cur)
+		}
+	}
+	return nil
+}
+
+func (m *Model) scrollLyrics(delta int) {
+	m.lyricsFollow = false
+	m.lyricsScroll = max(0, m.lyricsScroll+delta)
+}
+
+func (m *Model) refreshLyricsViewport() {
+	if len(m.lyrics.Lines) > 0 && m.lyricsFollow {
+		posMs := int64(m.status.Position * 1000)
+		active := catalog.ActiveLyricIndex(m.lyrics.Lines, posMs)
+		if active >= 0 {
+			m.lyricsScroll = max(0, active-max(2, m.paneInnerHeight()-2)/2)
+		}
+	}
+}
+
+func (m Model) mainPaneOuterWidth() int {
+	if m.wideLayout() {
+		return max(48, (m.width*62)/100)
+	}
+	return max(24, m.width)
+}
+
+func (m Model) mainPaneInnerWidth() int {
+	return max(16, m.mainPaneOuterWidth()-4)
+}
+
+func (m Model) subBarHeightHint() int {
+	if m.tab == TabSearch && !m.inCollection {
+		if m.height < 22 {
+			return 2
+		}
+		return 4
+	}
+	if m.tab == TabLibrary && !m.inCollection {
+		return 1
+	}
+	return 0
+}
+
+func (m Model) footerHeightHint() int {
+	if m.height >= 18 {
+		return 1
+	}
+	return 0
+}
+
+func (m Model) paneInnerHeight() int {
+	// header (1) + subBar + borders (2) + playerCard (4) + footerHint (0 or 1)
+	h := m.height - 7 - m.subBarHeightHint() - m.footerHeightHint()
+	if h < 4 {
+		h = 4
+	}
+	return h
+}
+
+func clampLines(lines []string, h int) string {
+	if h <= 0 {
+		return ""
+	}
+	if len(lines) > h {
+		lines = lines[:h]
+	}
+	for len(lines) < h {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) View() string {
+	w := max(24, m.width)
+	h := max(12, m.height)
+
+	if m.showHelp {
+		lines := []string{
+			m.styles.Accent.Render("RESONA CLI · KEYBINDINGS"),
+			"",
+			"Navigation         1 Home · 2 Search · 3 Library · 4 Lyrics · 5/Tab Focus Queue",
+			"Lists              ↑/↓ or j/k move · Enter play/open · Esc/Backspace back",
+			"Search             / focus search · Tab/f cycle filter (songs/albums/artists/playlists)",
+			"Queue              e add to queue (before Autoplay) · N play next · d remove · K/J move · c clear",
+			"Playback           Space play/pause · n next · p prev · ←/→ seek ±5s · +/- volume · m mute",
+			"Lyrics             ↑/↓ scroll · c re-center auto-follow",
+			"Modes & Actions    a toggle Autoplay · s Shuffle · r Repeat · R start Radio · L like song · q quit",
+			"",
+			m.styles.Muted.Render("Press ? or Esc to close"),
+		}
+		maxHelpW := max(20, w-8)
+		for i, line := range lines {
+			if lipgloss.Width(line) > maxHelpW {
+				lines[i] = truncate(line, maxHelpW)
+			}
+		}
+		help := strings.Join(lines, "\n")
+		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.styles.HelpBox.Render(help))
+	}
+
+	header := m.renderHeader()
+	subBar := m.renderSubBar()
+	playerBar := m.renderPlayerBar()
+	footerBar := ""
+	footerH := m.footerHeightHint()
+	if footerH > 0 {
+		footerBar = m.renderFooterBar()
+	}
+
+	subBarH := 0
+	if subBar != "" {
+		subBarH = lipgloss.Height(subBar)
+	}
+	paneOuterH := max(5, h-lipgloss.Height(header)-subBarH-lipgloss.Height(playerBar)-footerH)
+	paneInnerH := max(3, paneOuterH-2)
+
+	var body string
+	if m.wideLayout() {
+		mainOuterW := m.mainPaneOuterWidth()
+		queueOuterW := max(28, w-mainOuterW-1)
+		mainInnerW := max(16, mainOuterW-4)
+		queueInnerW := max(16, queueOuterW-4)
+
+		mainLines := strings.Split(m.renderMainPane(mainInnerW, paneInnerH), "\n")
+		queueLines := strings.Split(m.renderQueuePane(queueInnerW, paneInnerH), "\n")
+
+		mainBorder := colorBorder
+		if !m.focusQueue {
+			mainBorder = colorAccent
+		}
+		queueBorder := colorBorder
+		if m.focusQueue {
+			queueBorder = colorAccent
+		}
+
+		leftBox := renderRoundedBox(mainLines, mainOuterW, paneOuterH, 1, mainBorder, "")
+		rightBox := renderRoundedBox(queueLines, queueOuterW, paneOuterH, mainOuterW+2, queueBorder, "")
+		body = joinSideBySide(leftBox, rightBox, mainOuterW)
+	} else {
+		paneOuterW := max(24, w)
+		paneInnerW := max(16, paneOuterW-4)
+		var content string
+		if m.tab == TabQueue {
+			content = m.renderQueuePane(paneInnerW, paneInnerH)
+		} else {
+			content = m.renderMainPane(paneInnerW, paneInnerH)
+		}
+		boxLines := renderRoundedBox(strings.Split(content, "\n"), paneOuterW, paneOuterH, 1, colorAccent, "")
+		for i := range boxLines {
+			boxLines[i] += "\x1b[K"
+		}
+		body = strings.Join(boxLines, "\n")
+	}
+
+	parts := []string{header}
+	if subBar != "" {
+		parts = append(parts, subBar)
+	}
+	parts = append(parts, body, playerBar)
+	if footerBar != "" {
+		parts = append(parts, footerBar)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func wrapInlineTokens(tokens []string, maxWidth int) string {
+	if len(tokens) == 0 {
+		return ""
+	}
+	if maxWidth <= 0 {
+		return strings.Join(tokens, " ")
+	}
+	var rows []string
+	cur := ""
+	for _, tok := range tokens {
+		if cur == "" {
+			cur = tok
+			continue
+		}
+		if lipgloss.Width(cur)+1+lipgloss.Width(tok) <= maxWidth {
+			cur += " " + tok
+		} else {
+			rows = append(rows, cur)
+			cur = tok
+		}
+	}
+	if cur != "" {
+		rows = append(rows, cur)
+	}
+	return strings.Join(rows, "\n")
+}
+
+func (m Model) renderSubBar() string {
+	w := max(24, m.width)
+	switch m.tab {
+	case TabSearch:
+		if m.inCollection {
+			return ""
+		}
+		var chips []string
+		for i, f := range searchFilters {
+			label := strings.ToUpper(f[:1]) + f[1:]
+			if i == m.searchFilter {
+				chips = append(chips, m.styles.ChipActive.Render(label))
+			} else {
+				chips = append(chips, m.styles.ChipInactive.Render(label))
+			}
+		}
+		searchBox := lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(func() lipgloss.Color {
+				if m.searchInput.Focused() {
+					return colorAccent
+				}
+				return colorBorder
+			}()).
+			Padding(0, 1).
+			Width(max(20, w-2)).
+			Render(m.searchInput.View())
+		chipRow := " " + wrapInlineTokens(chips, max(20, w-2))
+		return searchBox + "\n" + chipRow
+	case TabLibrary:
+		if m.inCollection {
+			return ""
+		}
+		labels := []string{"Liked", "History", "Playlists", "Local files"}
+		var chips []string
+		for i, l := range labels {
+			if LibTab(i) == m.libTab {
+				chips = append(chips, m.styles.TabActive.Render(l))
+			} else {
+				chips = append(chips, m.styles.TabInactive.Render(l))
+			}
+		}
+		row := wrapInlineTokens(chips, max(20, w-2))
+		hint := m.styles.Muted.Render("[ / ] switch")
+		if lipgloss.Width(row)+2+lipgloss.Width(hint) <= w-2 {
+			row += "  " + hint
+		}
+		return " " + row
+	}
+	return ""
+}
+
+func renderRoundedBox(content []string, outerW, outerH, startCol1Based int, borderColor, fillBg lipgloss.Color) []string {
+	if outerW < 6 {
+		outerW = 6
+	}
+	if outerH < 3 {
+		outerH = 3
+	}
+	innerW := outerW - 4
+	innerH := outerH - 2
+
+	bStyle := lipgloss.NewStyle().Foreground(borderColor)
+	padStyle := lipgloss.NewStyle()
+	if fillBg != "" {
+		bStyle = bStyle.Background(fillBg)
+		padStyle = padStyle.Background(fillBg)
+	}
+
+	top := bStyle.Render("╭" + strings.Repeat("─", outerW-2) + "╮")
+	bot := bStyle.Render("╰" + strings.Repeat("─", outerW-2) + "╯")
+	leftB := bStyle.Render("│")
+	rightB := bStyle.Render("│")
+	padL := padStyle.Render(" ")
+	closeCol := startCol1Based + outerW - 1
+
+	rows := make([]string, 0, outerH)
+	rows = append(rows, top)
+	for i := 0; i < innerH; i++ {
+		raw := ""
+		if i < len(content) {
+			raw = content[i]
+		}
+		raw = truncate(raw, innerW)
+		visW := ansi.StringWidth(raw)
+		rem := max(0, innerW-visW)
+		padR := padStyle.Render(strings.Repeat(" ", rem+1))
+		// Reset SGR and jump cursor to exact column so HarfBuzz/Indic glyphs never shift │.
+		line := leftB + padL + raw + padR + "\x1b[0m" + fmt.Sprintf("\x1b[%dG", closeCol) + rightB
+		rows = append(rows, line)
+	}
+	rows = append(rows, bot)
+	return rows
+}
+
+func joinSideBySide(left, right []string, mainOuterW int) string {
+	n := max(len(left), len(right))
+	out := make([]string, 0, n)
+	rightCol := mainOuterW + 2
+	sep := " \x1b[0m\x1b[K" + fmt.Sprintf("\x1b[%dG", rightCol)
+	for i := 0; i < n; i++ {
+		l := ""
+		if i < len(left) {
+			l = left[i]
+		}
+		r := ""
+		if i < len(right) {
+			r = right[i]
+		}
+		out = append(out, l+sep+r)
+	}
+	return strings.Join(out, "\n")
+}
+
+func highlightLine(styledContent string, innerW int) string {
+	if innerW <= 3 {
+		return styledContent
+	}
+	visW := ansi.StringWidth(styledContent)
+	if visW > innerW-2 {
+		styledContent = truncate(styledContent, innerW-2)
+		visW = ansi.StringWidth(styledContent)
+	}
+	rem := max(0, innerW-2-visW)
+	bar := lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Render("▎")
+	space := lipgloss.NewStyle().Background(colorHighlightBg).Render(" ")
+	tail := lipgloss.NewStyle().Background(colorHighlightBg).Render(strings.Repeat(" ", rem))
+	return bar + space + styledContent + tail
+}
+
+func renderTrackBar(width int, ratio float64, bg lipgloss.Color) string {
+	if width <= 0 {
+		return ""
+	}
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	filled := int(ratio * float64(width))
+	if ratio > 0 && filled == 0 {
+		filled = 1
+	}
+	if filled > width {
+		filled = width
+	}
+	empty := width - filled
+	fStyle := lipgloss.NewStyle().Foreground(colorAccent)
+	eStyle := lipgloss.NewStyle().Foreground(colorBorder)
+	if bg != "" {
+		fStyle = fStyle.Background(bg)
+		eStyle = eStyle.Background(bg)
+	}
+	return fStyle.Render(strings.Repeat("━", filled)) + eStyle.Render(strings.Repeat("─", empty))
+}
+
+func (m Model) renderHeader() string {
+	w := max(24, m.width)
+	compact := w < 80
+	logo := m.styles.LogoBadge.Render("♫ RESONA")
+	if w < 60 {
+		logo = m.styles.LogoBadge.Render("RESONA")
+	}
+
+	type navTab struct {
+		tab   Tab
+		label string
+	}
+	var tabs []navTab
+	if compact {
+		tabs = []navTab{
+			{TabHome, "1 Home"},
+			{TabSearch, "2 Search"},
+			{TabLibrary, "3 Lib"},
+			{TabLyrics, "4 Lyric"},
+		}
+		if !m.wideLayout() {
+			tabs = append(tabs, navTab{TabQueue, fmt.Sprintf("5 Q(%d)", max(0, m.queue.Len()-m.queue.Index-1))})
+		}
+	} else {
+		tabs = []navTab{
+			{TabHome, "1 Home"},
+			{TabSearch, "2 Search"},
+			{TabLibrary, "3 Library"},
+			{TabLyrics, "4 Lyrics"},
+		}
+		if !m.wideLayout() {
+			tabs = append(tabs, navTab{TabQueue, fmt.Sprintf("5 Queue (%d)", max(0, m.queue.Len()-m.queue.Index-1))})
+		}
+	}
+
+	surfSpace := lipgloss.NewStyle().Background(colorSurface).Render(" ")
+	var pills []string
+	for _, t := range tabs {
+		if m.tab == t.tab && !m.focusQueue {
+			pills = append(pills, m.styles.TabActive.Render(t.label))
+		} else {
+			pills = append(pills, m.styles.TabInactive.Render(t.label))
+		}
+	}
+
+	left := logo + surfSpace + strings.Join(pills, surfSpace)
+	availRight := w - 2 - lipgloss.Width(left) - 1
+
+	surfMuted := lipgloss.NewStyle().Foreground(colorMuted).Background(colorSurface)
+	surfAccent := lipgloss.NewStyle().Foreground(colorAccent).Background(colorSurface).Bold(true)
+	surfErr := lipgloss.NewStyle().Foreground(colorError).Background(colorSurface).Bold(true)
+
+	var right string
+	switch {
+	case m.toastText != "":
+		msg := truncate(m.toastText, max(8, availRight-2))
+		if m.toastErr {
+			right = surfErr.Render(msg)
+		} else {
+			right = surfAccent.Render(msg)
+		}
+	case m.loadingCount > 0 || m.resolving:
+		if availRight >= 12 {
+			right = m.spinner.View() + surfSpace + surfAccent.Render("Loading…")
+		} else if availRight >= 2 {
+			right = m.spinner.View()
+		}
+	case availRight >= 28:
+		right = surfMuted.Render("/ Search  ? Help  q Quit")
+	case availRight >= 12:
+		right = surfMuted.Render("? Help  q Quit")
+	}
+
+	if lipgloss.Width(right) > max(0, availRight) {
+		right = ""
+	}
+	gap := max(1, w-2-lipgloss.Width(left)-lipgloss.Width(right))
+	line := left + lipgloss.NewStyle().Background(colorSurface).Render(strings.Repeat(" ", gap)) + right
+	if right == "" {
+		line = left
+	}
+	return m.styles.HeaderBar.Width(w).Render(line)
+}
+
+func (m *Model) renderLyricsPane(w, h int) string {
+	cur, hasCur := m.queue.Current()
+
+	kickerText := "LYRICS / NOW PLAYING"
+	if w < 36 {
+		kickerText = "LYRICS"
+	}
+	kicker := lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(kickerText)
+
+	badge := ""
+	if len(m.lyrics.Lines) > 0 {
+		if m.lyricsFollow {
+			badge = lipgloss.NewStyle().Foreground(colorAccent).Render("● SYNCED")
+		} else {
+			badge = m.styles.Muted.Render("● PAUSED")
+		}
+	} else if strings.TrimSpace(m.lyrics.Lyrics) != "" {
+		badge = m.styles.Muted.Render("● LYRICS")
+	}
+
+	topLine := kicker
+	if badge != "" && w > lipgloss.Width(kicker)+lipgloss.Width(badge)+1 {
+		topLine += strings.Repeat(" ", w-lipgloss.Width(kicker)-lipgloss.Width(badge)) + badge
+	}
+	lines := []string{topLine}
+
+	if hasCur && h >= 7 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorText).Bold(true).Render(truncate(cur.Title, max(8, w))))
+		if cur.Artist != "" && h >= 8 {
+			lines = append(lines, m.styles.Muted.Render(truncate(cur.Artist, max(8, w))))
+		}
+	}
+	if h >= 5 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorBorder).Render(strings.Repeat("─", max(8, w))))
+	}
+
+	footerReserve := 0
+	if h >= 9 {
+		footerReserve = 1
+	}
+	avail := max(1, h-len(lines)-footerReserve)
+	if avail >= 8 {
+		lines = append(lines, "")
+		avail--
+	}
+
+	if len(m.lyrics.Lines) > 0 {
+		posMs := int64(m.status.Position * 1000)
+		active := catalog.ActiveLyricIndex(m.lyrics.Lines, posMs)
+
+		start := 0
+		if m.lyricsFollow {
+			if active >= 0 {
+				start = active - avail/2
+			}
+		} else {
+			start = m.lyricsScroll
+		}
+		maxStart := max(0, len(m.lyrics.Lines)-avail)
+		if start < 0 {
+			start = 0
+		}
+		if start > maxStart {
+			start = maxStart
+		}
+		m.lyricsScroll = start
+		end := min(len(m.lyrics.Lines), start+avail)
+
+		for i := start; i < end; i++ {
+			text := strings.TrimSpace(m.lyrics.Lines[i].Text)
+			if text == "" {
+				text = "· · ·"
+			}
+			clipped := truncate(text, max(4, w-7))
+			if i == active {
+				activeStr := lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Bold(true).Render("▶  " + clipped)
+				lines = append(lines, highlightLine(activeStr, w))
+			} else if active >= 0 && i < active {
+				lines = append(lines, "   "+m.styles.Muted.Render("·  "+clipped))
+			} else {
+				lines = append(lines, "   "+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
+			}
+		}
+	} else if strings.TrimSpace(m.lyrics.Lyrics) != "" {
+		rawLines := strings.Split(strings.TrimSpace(m.lyrics.Lyrics), "\n")
+		maxStart := max(0, len(rawLines)-avail)
+		start := m.lyricsScroll
+		if start < 0 {
+			start = 0
+		}
+		if start > maxStart {
+			start = maxStart
+		}
+		m.lyricsScroll = start
+		end := min(len(rawLines), start+avail)
+		for i := start; i < end; i++ {
+			clipped := truncate(strings.TrimSpace(rawLines[i]), max(4, w-7))
+			lines = append(lines, "   "+m.styles.Muted.Render("·  ")+m.styles.Row.Render(clipped))
+		}
+	} else {
+		msg := "Play a song to view synchronized lyrics."
+		if hasCur && m.resolving {
+			msg = "Loading lyrics…"
+		} else if hasCur {
+			msg = "No lyrics available for this track."
+		}
+		lines = append(lines, m.styles.Muted.Render(truncate(msg, max(8, w))))
+	}
+
+	if footerReserve > 0 {
+		for len(lines) < h-1 {
+			lines = append(lines, "")
+		}
+		hint := "↑ ↓ Scroll lyrics   c Auto-scroll"
+		if !m.lyricsFollow {
+			hint = "↑ ↓ Scroll lyrics   c Resume sync"
+		}
+		lines = append(lines, m.styles.Muted.Render(truncate(hint, max(8, w))))
+	}
+	return clampLines(lines, h)
+}
+
+func (m *Model) renderMainPane(w, h int) string {
+	if m.tab == TabLyrics {
+		return m.renderLyricsPane(w, h)
+	}
+
+	rows := m.mainRows()
+	heading := "DISCOVER"
+	switch {
+	case m.inCollection:
+		heading = "← " + m.collectionTitle
+	case m.tab == TabSearch:
+		if m.searchQuery != "" {
+			heading = "SEARCH · " + m.searchQuery
+		} else {
+			heading = "SEARCH"
+		}
+	case m.tab == TabLibrary:
+		libNames := []string{"LIKED SONGS", "RECENTLY PLAYED", "PLAYLISTS", "LOCAL FILES"}
+		idx := int(m.libTab)
+		if idx >= 0 && idx < len(libNames) {
+			heading = "LIBRARY · " + libNames[idx]
+		} else {
+			heading = "LIBRARY"
+		}
+	}
+
+	trackCount := 0
+	for _, r := range rows {
+		if !r.Header {
+			trackCount++
+		}
+	}
+	rightMeta := ""
+	if trackCount > 0 {
+		rightMeta = m.styles.Muted.Render(fmt.Sprintf("%d items", trackCount))
+	}
+	headLeft := lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(truncate(heading, max(8, w-lipgloss.Width(rightMeta)-2)))
+	headLine := headLeft
+	if rightMeta != "" && w > lipgloss.Width(headLeft)+lipgloss.Width(rightMeta)+1 {
+		headLine += strings.Repeat(" ", w-lipgloss.Width(headLeft)-lipgloss.Width(rightMeta)) + rightMeta
+	}
+
+	lines := []string{headLine}
+	if h >= 5 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorBorder).Render(strings.Repeat("─", max(8, w))))
+	}
+
+	footerReserve := 0
+	if h >= 9 {
+		footerReserve = 1
+	}
+
+	if len(rows) == 0 {
+		msg := "No items"
+		if m.loadingCount > 0 {
+			msg = "Loading…"
+		} else if m.tab == TabSearch && m.searchQuery == "" {
+			msg = "Press / and type a song, artist, or YouTube URL"
+		}
+		lines = append(lines, m.styles.Muted.Render(truncate(msg, max(8, w))))
+		if footerReserve > 0 {
+			for len(lines) < h-1 {
+				lines = append(lines, "")
+			}
+			lines = append(lines, m.styles.Muted.Render(truncate("/ Search   Enter Play   ? Help", max(8, w))))
+		}
+		return clampLines(lines, h)
+	}
+
+	avail := max(1, h-len(lines)-footerReserve)
+	start := 0
+	if m.cursor >= avail {
+		start = m.cursor - avail + 1
+	}
+	end := min(len(rows), start+avail)
+	cur, hasCur := m.queue.Current()
+
+	for i := start; i < end; i++ {
+		r := rows[i]
+		if r.Header {
+			lines = append(lines, "  "+lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(truncate(r.Label, max(8, w-2))))
+			continue
+		}
+		t := r.Track
+		selected := i == m.cursor && !m.focusQueue
+		playing := hasCur && cur.ID == t.ID && t.ID != ""
+
+		prefix := "  "
+		if selected || playing {
+			prefix = "▶ "
+		}
+		liked := ""
+		if m.isLiked(t.ID) {
+			liked = " ♥"
+		}
+		meta := t.Artist
+		if meta == "" && t.Kind != "" {
+			meta = strings.ToUpper(t.Kind[:1]) + t.Kind[1:]
+		}
+		dur := t.Duration
+		if dur == "" && t.Seconds > 0 {
+			dur = catalog.FormatDuration(t.Seconds)
+		}
+
+		bodyW := max(8, w-2)
+		if selected {
+			bodyW = max(8, w-2)
+		}
+		reserved := ansi.StringWidth(liked)
+		if dur != "" {
+			reserved += len(dur) + 2
+		}
+
+		label := prefix + t.Title
+		if meta != "" {
+			label += " · " + meta
+		}
+		clipped := truncate(label, max(6, bodyW-reserved))
+
+		if selected {
+			hiTitle := lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Bold(true).Render(truncate(prefix+t.Title, max(6, bodyW-reserved)))
+			hiMeta := ""
+			remTitle := max(0, bodyW-reserved-ansi.StringWidth(hiTitle))
+			if meta != "" && remTitle > 5 {
+				hiMeta = lipgloss.NewStyle().Foreground(colorMuted).Background(colorHighlightBg).Render(truncate(" · "+meta, remTitle))
+			}
+			hiLiked := ""
+			if liked != "" {
+				hiLiked = lipgloss.NewStyle().Foreground(colorLiked).Background(colorHighlightBg).Render(liked)
+			}
+			leftSeg := hiTitle + hiMeta + hiLiked
+			if dur != "" {
+				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
+				leftSeg += lipgloss.NewStyle().Background(colorHighlightBg).Render(strings.Repeat(" ", gap)) +
+					lipgloss.NewStyle().Foreground(colorMuted).Background(colorHighlightBg).Render(dur)
+			}
+			lines = append(lines, highlightLine(leftSeg, w))
+		} else if playing {
+			leftSeg := m.styles.Accent.Render(clipped)
+			if liked != "" {
+				leftSeg += m.styles.Liked.Render(liked)
+			}
+			if dur != "" {
+				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
+				leftSeg += strings.Repeat(" ", gap) + m.styles.Muted.Render(dur)
+			}
+			lines = append(lines, "  "+leftSeg)
+		} else {
+			baseTitle := truncate(prefix+t.Title, max(6, bodyW-reserved))
+			leftSeg := m.styles.Row.Render(baseTitle)
+			remTitle := max(0, bodyW-reserved-ansi.StringWidth(baseTitle))
+			if meta != "" && remTitle > 5 {
+				leftSeg += m.styles.Muted.Render(truncate(" · "+meta, remTitle))
+			}
+			if liked != "" {
+				leftSeg += m.styles.Liked.Render(liked)
+			}
+			if dur != "" {
+				gap := max(1, bodyW-ansi.StringWidth(leftSeg)-len(dur))
+				leftSeg += strings.Repeat(" ", gap) + m.styles.Muted.Render(dur)
+			}
+			lines = append(lines, "  "+leftSeg)
+		}
+	}
+
+	if footerReserve > 0 {
+		for len(lines) < h-1 {
+			lines = append(lines, "")
+		}
+		hint := "↑ ↓ Move   Enter Play   e Queue   N Play next   L Like"
+		if m.inCollection {
+			hint = "↑ ↓ Move   Enter Play   Esc Back   e Queue"
+		}
+		lines = append(lines, m.styles.Muted.Render(truncate(hint, max(8, w))))
+	}
+	return clampLines(lines, h)
+}
+
+func (m *Model) renderQueuePane(w, h int) string {
+	title := lipgloss.NewStyle().Foreground(colorText).Bold(true).Render("PLAY QUEUE")
+	rightBadge := ""
+	if m.autoplay {
+		if w >= 30 {
+			rightBadge = m.styles.Accent.Render("Autoplay") + m.styles.Muted.Render(" · UP NEXT")
+		} else {
+			rightBadge = m.styles.Accent.Render("Autoplay")
+		}
+	} else if w >= 22 {
+		rightBadge = m.styles.Muted.Render("UP NEXT")
+	}
+
+	headLine := title
+	if rightBadge != "" && w > lipgloss.Width(title)+lipgloss.Width(rightBadge)+1 {
+		headLine += strings.Repeat(" ", w-lipgloss.Width(title)-lipgloss.Width(rightBadge)) + rightBadge
+	} else if rightBadge != "" && m.autoplay {
+		headLine = title + " " + m.styles.Accent.Render("Autoplay")
+	}
+
+	lines := []string{headLine}
+	if h >= 5 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(colorBorder).Render(strings.Repeat("─", max(8, w))))
+	}
+
+	footerReserve := 0
+	if h >= 9 {
+		footerReserve = 1
+	}
+
+	if m.queue.Len() == 0 {
+		lines = append(lines, m.styles.Muted.Render(truncate("Queue is empty", max(8, w))))
+		if footerReserve > 0 {
+			for len(lines) < h-1 {
+				lines = append(lines, "")
+			}
+			lines = append(lines, m.styles.Muted.Render(truncate("Tab Switch focus   Enter Play", max(8, w))))
+		}
+		return clampLines(lines, h)
+	}
+
+	avail := max(1, h-len(lines)-footerReserve)
+	focusIdx := m.queue.Index
+	if m.focusQueue || m.tab == TabQueue {
+		focusIdx = m.queueCursor
+	}
+
+	if avail >= 10 {
+		maxItems := max(1, avail/2)
+		start := 0
+		if focusIdx >= maxItems {
+			start = focusIdx - maxItems + 1
+		}
+		end := min(m.queue.Len(), start+maxItems)
+
+		for i := start; i < end; i++ {
+			it := m.queue.Items[i]
+			playing := i == m.queue.Index
+			selected := (m.focusQueue || m.tab == TabQueue) && i == m.queueCursor
+			cardHighlight := selected || (!(m.focusQueue || m.tab == TabQueue) && playing)
+
+			num := fmt.Sprintf("%02d", i+1)
+			if playing {
+				num = "▶ "
+			}
+			artist := it.Artist
+			if artist == "" {
+				if it.QueueOrigin == queue.OriginAutoplay {
+					artist = "Autoplay"
+				} else {
+					artist = "Resona"
+				}
+			}
+
+			textW := max(4, w-7)
+			clippedTitle := truncate(it.Title, textW)
+			clippedArtist := truncate(artist, textW)
+
+			if cardHighlight {
+				numFg := colorMuted
+				titleFg := colorText
+				if playing || selected {
+					numFg = colorAccent
+					titleFg = colorAccent
+				}
+				line1 := lipgloss.NewStyle().Foreground(numFg).Background(colorHighlightBg).Bold(true).Render(num) +
+					lipgloss.NewStyle().Background(colorHighlightBg).Render("  ") +
+					lipgloss.NewStyle().Foreground(titleFg).Background(colorHighlightBg).Bold(true).Render(clippedTitle)
+				line2 := lipgloss.NewStyle().Foreground(colorMuted).Background(colorHighlightBg).Render("    " + clippedArtist)
+				lines = append(lines, highlightLine(line1, w), highlightLine(line2, w))
+			} else {
+				numStr := m.styles.Muted.Render(num)
+				if playing {
+					numStr = m.styles.Accent.Render(num)
+				}
+				line1 := "  " + numStr + "  " + m.styles.Row.Render(clippedTitle)
+				line2 := "      " + m.styles.Muted.Render(clippedArtist)
+				lines = append(lines, line1, line2)
+			}
+		}
+	} else {
+		start := 0
+		if focusIdx >= avail {
+			start = focusIdx - avail + 1
+		}
+		end := min(m.queue.Len(), start+avail)
+		for i := start; i < end; i++ {
+			it := m.queue.Items[i]
+			playing := i == m.queue.Index
+			selected := (m.focusQueue || m.tab == TabQueue) && i == m.queueCursor
+			mark := fmt.Sprintf("%02d ", i+1)
+			if playing {
+				mark = "▶  "
+			}
+			label := truncate(mark+it.Title+" · "+it.Artist, max(6, w-2))
+			if selected || (!(m.focusQueue || m.tab == TabQueue) && playing) {
+				lines = append(lines, highlightLine(lipgloss.NewStyle().Foreground(colorAccent).Background(colorHighlightBg).Bold(true).Render(label), w))
+			} else if playing {
+				lines = append(lines, "  "+m.styles.Accent.Render(label))
+			} else {
+				lines = append(lines, "  "+m.styles.Row.Render(label))
+			}
+		}
+	}
+
+	if footerReserve > 0 {
+		for len(lines) < h-1 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, m.styles.Muted.Render(truncate("Tab Switch focus   Enter Play", max(8, w))))
+	}
+	return clampLines(lines, h)
+}
+
+func (m Model) renderPlayerBar() string {
+	outerW := max(24, m.width)
+	innerW := max(16, outerW-4)
+
+	surf := func(fg lipgloss.Color, bold bool, s string) string {
+		st := lipgloss.NewStyle().Foreground(fg).Background(colorSurface)
+		if bold {
+			st = st.Bold(true)
+		}
+		return st.Render(s)
+	}
+	surfBg := func(n int) string {
+		if n <= 0 {
+			return ""
+		}
+		return lipgloss.NewStyle().Background(colorSurface).Render(strings.Repeat(" ", n))
+	}
+
+	cur, ok := m.queue.Current()
+	title := "Nothing playing"
+	artist := ""
+	if ok {
+		title = cur.Title
+		artist = cur.Artist
+	}
+	stateGlyph := "■"
+	if m.resolving {
+		stateGlyph = m.spinner.View()
+	} else if !ok {
+		stateGlyph = "■"
+	} else if m.status.Playing {
+		stateGlyph = "▶"
+	} else if m.status.Paused {
+		stateGlyph = "⏸"
+	}
+
+	pos := int(m.status.Position)
+	dur := int(m.status.Duration)
+	if dur == 0 && ok {
+		dur = cur.Seconds
+	}
+	ratio := 0.0
+	if dur > 0 {
+		ratio = m.status.Position / float64(dur)
+		if ratio < 0 {
+			ratio = 0
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+	}
+
+	modes := surf(colorMuted, false, fmt.Sprintf("VOL %3.0f%%", m.volume))
+	if outerW >= 62 {
+		if m.autoplay {
+			modes += surfBg(2) + surf(colorAccent, false, "[AUTO]")
+		}
+		if m.shuffle {
+			modes += surfBg(1) + surf(colorAccent, false, "[SHUF]")
+		}
+		if m.repeat != queue.RepeatOff {
+			modes += surfBg(1) + surf(colorAccent, false, "[REP:"+m.repeat.String()+"]")
+		}
+	}
+	if ok && m.isLiked(cur.ID) {
+		modes += surfBg(1) + surf(colorLiked, false, "♥")
+	}
+
+	center := ""
+	if innerW >= 80 {
+		playCtr := "■"
+		if ok {
+			if m.status.Playing {
+				playCtr = "▶"
+			} else {
+				playCtr = "⏸"
+			}
+		}
+		center = surf(colorMuted, false, "|<") + surfBg(3) + surf(colorText, true, playCtr) + surfBg(3) + surf(colorMuted, false, ">|")
+	}
+
+	modesW := ansi.StringWidth(modes)
+	centerW := ansi.StringWidth(center)
+	leftMax := innerW - modesW - 2
+	if centerW > 0 {
+		leftMax = max(10, (innerW-centerW)/2-2)
+	}
+	titleFG := colorMuted
+	if ok {
+		titleFG = colorAccent
+	}
+	leftStr := surf(titleFG, ok, truncate(stateGlyph+"  "+title, max(8, leftMax)))
+	leftW := ansi.StringWidth(leftStr)
+
+	var topLine string
+	if centerW > 0 {
+		centerPos := max(leftW+2, (innerW-centerW)/2)
+		gapL := max(1, centerPos-leftW)
+		gapR := max(1, innerW-leftW-gapL-centerW-modesW)
+		topLine = leftStr + surfBg(gapL) + center + surfBg(gapR) + modes
+	} else {
+		gap := max(1, innerW-leftW-modesW)
+		topLine = leftStr + surfBg(gap) + modes
+	}
+
+	posStr := catalog.FormatDuration(pos)
+	durStr := catalog.FormatDuration(dur)
+	artistSeg := ""
+	artistW := 0
+	if artist != "" && innerW >= 64 {
+		clippedArtist := truncate(artist, min(26, innerW/4))
+		artistSeg = surf(colorMuted, false, clippedArtist) + surfBg(3)
+		artistW = ansi.StringWidth(artistSeg)
+	}
+	barW := max(8, innerW-artistW-len(posStr)-len(durStr)-4)
+	botLine := artistSeg +
+		surf(colorMuted, false, posStr) +
+		surfBg(2) +
+		renderTrackBar(barW, ratio, colorSurface) +
+		surfBg(2) +
+		surf(colorMuted, false, durStr)
+
+	box := renderRoundedBox([]string{topLine, botLine}, outerW, 4, 1, colorBorder, colorSurface)
+	for i := range box {
+		box[i] += "\x1b[K"
+	}
+	return strings.Join(box, "\n")
+}
+
+func (m Model) renderFooterBar() string {
+	w := max(24, m.width)
+	hints := "SPACE Play/Pause   n Next   p Previous   ← → Seek   +/- Volume   L Favorite   Tab Focus"
+	if w < 86 {
+		hints = "SPACE Play/Pause   n/p Skip   ←/→ Seek   +/- Vol   Tab Focus"
+	}
+	return " " + m.styles.Muted.Render(truncate(hints, max(8, w-2)))
+}
+
+func (m Model) cmdHome() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), catalog.DefaultTimeout())
+		defer cancel()
+		sections, err := m.client.Home(ctx)
+		return homeLoadedMsg{Sections: sections, Err: err}
+	}
+}
+
+func (m Model) cmdSearch(query, filter string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), catalog.DefaultTimeout())
+		defer cancel()
+		items, err := m.client.Search(ctx, query, filter, 30)
+		return searchLoadedMsg{Query: query, Filter: filter, Items: items, Err: err}
+	}
+}
+
+func (m Model) cmdOpenAlbum(item catalog.Track) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), catalog.DefaultTimeout())
+		defer cancel()
+		id := item.BrowseID
+		if id == "" {
+			id = item.ID
+		}
+		resp, err := m.client.Album(ctx, id)
+		title := resp.Title
+		if title == "" {
+			title = item.Title
+		}
+		return collectionLoadedMsg{Title: title, Items: resp.Items, Err: err, Push: true}
+	}
+}
+
+func (m Model) cmdOpenPlaylist(item catalog.Track) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), catalog.DefaultTimeout())
+		defer cancel()
+		id := item.BrowseID
+		if id == "" {
+			id = item.ID
+		}
+		resp, err := m.client.Playlist(ctx, id, 100)
+		title := resp.Title
+		if title == "" {
+			title = item.Title
+		}
+		return collectionLoadedMsg{Title: title, Items: resp.Items, Err: err, Push: true}
+	}
+}
+
+func (m Model) cmdOpenArtist(item catalog.Track) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), catalog.DefaultTimeout())
+		defer cancel()
+		id := item.BrowseID
+		if id == "" {
+			id = item.ArtistID
+		}
+		if id == "" {
+			id = item.ID
+		}
+		resp, err := m.client.Artist(ctx, id)
+		var items []catalog.Track
+		for _, s := range resp.Sections {
+			items = append(items, s.Items...)
+		}
+		title := resp.Title
+		if title == "" {
+			title = item.Title
+		}
+		return collectionLoadedMsg{Title: title, Items: items, Err: err, Push: true}
+	}
+}
+
+func (m Model) cmdOpenLink(rawURL string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), catalog.DefaultTimeout())
+		defer cancel()
+		resp, err := m.client.Link(ctx, rawURL)
+		title := resp.Title
+		if title == "" {
+			title = "YouTube Link"
+		}
+		return collectionLoadedMsg{Title: title, Items: resp.Items, Err: err, Push: false}
+	}
+}
+
+func (m Model) cmdResolveAndPlay(token uint64, t catalog.Track) tea.Cmd {
+	return func() tea.Msg {
+		if t.LocalPath != "" {
+			return streamReadyMsg{Token: token, Track: t, Stream: catalog.StreamResult{File: t.LocalPath}}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		res, err := m.client.Resolve(ctx, t.VideoID, m.quality)
+		return streamReadyMsg{Token: token, Track: t, Stream: res, Err: err}
+	}
+}
+
+func (m Model) cmdBufferAndPlay(token uint64, t catalog.Track) tea.Cmd {
+	return func() tea.Msg {
+		dir := filepath.Join(os.TempDir(), fmt.Sprintf("resona-cli-buffer-%d", os.Getuid()))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return streamReadyMsg{Token: token, Track: t, Err: err}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		res, err := m.client.Buffer(ctx, t.VideoID, dir, m.quality)
+		return streamReadyMsg{Token: token, Track: t, Stream: res, Err: err}
+	}
+}
+
+func (m Model) cmdRadio(token uint64, seed catalog.Track, advance, manual bool) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), catalog.DefaultTimeout())
+		defer cancel()
+		items, err := m.client.Radio(ctx, seed)
+		return radioLoadedMsg{
+			Token:   token,
+			SeedID:  seed.ID,
+			Items:   items,
+			Advance: advance,
+			Manual:  manual,
+			Err:     err,
+		}
+	}
+}
+
+func (m Model) cmdFetchLyrics(token uint64, t catalog.Track) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res, err := m.client.Lyrics(ctx, t)
+		return lyricsLoadedMsg{Token: token, Result: res, Err: err}
+	}
+}
+
+func formatMediaTitle(t catalog.Track) string {
+	title := strings.TrimSpace(t.Title)
+	artist := strings.TrimSpace(t.Artist)
+	if title != "" && artist != "" {
+		return title + " — " + artist
+	}
+	return title
+}
+
+func (m *Model) syncMPRIS() {
+	if m.mpris == nil {
+		return
+	}
+	cur, ok := m.queue.Current()
+	hasQueue := m.queue.Len() > 0
+	m.mpris.Sync(mpris.Snapshot{
+		Token:         m.queue.Token,
+		HasTrack:      ok,
+		Track:         cur,
+		Playing:       m.status.Playing,
+		Paused:        m.status.Paused || (ok && !m.status.Playing && m.resolving),
+		PositionSec:   m.status.Position,
+		DurationSec:   m.status.Duration,
+		Volume:        m.volume,
+		Speed:         m.status.Speed,
+		Shuffle:       m.shuffle,
+		Repeat:        m.repeat,
+		CanGoNext:     hasQueue,
+		CanGoPrevious: hasQueue,
+	})
+}
+
+func (m *Model) handleMPRISAction(act mpris.Action) tea.Cmd {
+	switch act.Kind {
+	case mpris.ActionQuit:
+		return tea.Quit
+	case mpris.ActionPlay:
+		if m.player != nil && m.queue.Len() > 0 {
+			if m.status.Idle && !m.resolving {
+				return m.startCurrentPlayback()
+			}
+			_ = m.player.SetPaused(false)
+			m.status.Paused = false
+			m.status.Playing = true
+		}
+	case mpris.ActionPause:
+		if m.player != nil && m.queue.Len() > 0 {
+			_ = m.player.SetPaused(true)
+			m.status.Playing = false
+			m.status.Paused = true
+		}
+	case mpris.ActionPlayPause:
+		if m.player != nil && m.queue.Len() > 0 {
+			_ = m.player.TogglePause()
+			m.status.Paused = !m.status.Paused
+			m.status.Playing = !m.status.Paused && !m.status.Idle
+		}
+	case mpris.ActionStop:
+		if m.player != nil {
+			_ = m.player.Stop()
+			m.status.Playing = false
+			m.status.Paused = false
+			m.status.Idle = true
+			m.status.Position = 0
+		}
+	case mpris.ActionNext:
+		return m.advanceNext()
+	case mpris.ActionPrevious:
+		seekStart, moved := m.queue.Previous(m.status.Position)
+		if seekStart && m.player != nil {
+			_ = m.player.SeekTo(0)
+			m.status.Position = 0
+			m.mpris.EmitSeeked(0)
+		} else if moved {
+			return m.startCurrentPlayback()
+		}
+	case mpris.ActionSeekOffset:
+		if m.player != nil && m.queue.Len() > 0 {
+			pos := maxF(0, m.status.Position+float64(act.OffsetUs)/1_000_000)
+			if m.status.Duration > 0 && pos > m.status.Duration {
+				pos = m.status.Duration
+			}
+			_ = m.player.SeekTo(pos)
+			m.status.Position = pos
+			m.mpris.EmitSeeked(pos)
+		}
+	case mpris.ActionSetPosition:
+		if m.player != nil && m.queue.Len() > 0 {
+			pos := maxF(0, float64(act.PositionUs)/1_000_000)
+			if m.status.Duration > 0 && pos > m.status.Duration {
+				pos = m.status.Duration
+			}
+			_ = m.player.SeekTo(pos)
+			m.status.Position = pos
+			m.mpris.EmitSeeked(pos)
+		}
+	case mpris.ActionSetShuffle:
+		m.shuffle = act.Shuffle
+	case mpris.ActionSetLoopStatus:
+		switch act.LoopStatus {
+		case "Track":
+			m.repeat = queue.RepeatTrack
+		case "Playlist":
+			m.repeat = queue.RepeatQueue
+		default:
+			m.repeat = queue.RepeatOff
+		}
+		return m.maybePrefetchAutoplay()
+	case mpris.ActionSetVolume:
+		vol := minF(100, maxF(0, act.Volume*100))
+		m.volume = vol
+		m.muted = vol == 0
+		if vol > 0 {
+			m.prevVolume = vol
+		}
+		if m.player != nil {
+			_ = m.player.SetVolume(vol)
+		}
+	case mpris.ActionSetRate:
+		if m.player != nil {
+			_ = m.player.SetSpeed(act.Rate)
+		}
+	}
+	return nil
+}
+
+func truncate(s string, maxWidth int) string {
+	if maxWidth <= 1 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= maxWidth {
+		return s
+	}
+	return ansi.Truncate(s, maxWidth, "…")
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minF(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxF(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
